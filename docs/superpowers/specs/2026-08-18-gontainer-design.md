@@ -109,10 +109,35 @@ gontainer run demo
           -> sethostname -> exec /sbin/init        // systemd가 PID 1
 ```
 
-`SysProcAttr.UidMappings`를 쓰면 Go가 매핑을 대신 써주지만 **직접 write한다**. 이유는 둘:
-
-1. 매핑 / veth 이동 / cgroup 배치의 **순서를 통제**해야 한다.
-2. uid_map 포맷과 `setgroups` 규칙이 이 실습의 학습 대상 그 자체다.
+> **Stage 1에서 정정됨.** 최초 설계는 "`SysProcAttr.UidMappings` 대신 uid_map을 직접
+> write한다"였으나 이는 불가능한 선택지였다. 매핑은 **clone(2)과 exec(2) 사이**에
+> 기록되어야 하는데, 그 구간은 사용자 코드가 도달할 수 없다.
+>
+> 이유가 두 겹이다. (1) 매핑 전의 자식은 호스트 uid 0이 매핑 범위 밖이라
+> overflowuid(65534, nobody)로 보인다. (2) uid != 0인 프로세스가 exec하면
+> capability가 전부 떨어진다 — clone된 자식은 새 user namespace에서 전체
+> capability를 받지만 매핑되기 전에 exec이 일어나면 그 자리에서 잃는다.
+> 부모가 나중에 uid_map을 써도 자식은 이미 nobody에 capability 0인 상태라
+> `setuid(0)`조차 `EPERM`으로 실패한다 (실측 확인).
+>
+> 따라서 컨테이너 본체는 Go 런타임 경로를 쓴다.
+>
+> ```go
+> SysProcAttr{
+>     Cloneflags:                 CLONE_NEWUSER | ...,
+>     UidMappings, GidMappings:   []SysProcIDMap{{0, 100000, 65536}},
+>     GidMappingsEnableSetgroups: true,   // root이므로 deny 불필요, systemd가 요구
+>     Credential:                 &Credential{Uid: 0, Gid: 0},
+> }
+> ```
+>
+> 런타임은 `clone -> 부모가 매핑 기록 -> setgroups/setgid/setuid -> exec` 순으로
+> 처리한다. `Credential`이 없으면 매핑이 있어도 자식은 여전히 nobody다 —
+> 매핑을 만드는 것과 그 안으로 들어가는 것은 별개의 일이다.
+>
+> 순서 통제는 별도의 **동기화 파이프**로 유지한다. 자식은 exec 직후 fd 3에서
+> 1바이트를 기다리므로, 부모는 그 사이에 veth 이동 등 준비 작업을 할 수 있다.
+> `internal/idmap`의 직접 write 경로는 Stage 3의 idmap holder 프로세스에서 쓰인다.
 
 ### 3.3 rootfs 소유권 — idmapped mount
 

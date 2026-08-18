@@ -1,0 +1,126 @@
+package main
+
+import (
+	"errors"
+	"flag"
+	"fmt"
+	"os"
+	"os/exec"
+	"syscall"
+
+	"github.com/baro/gontainer/internal/containerinit"
+	"github.com/baro/gontainer/internal/idmap"
+)
+
+// cmdRun 은 부모(호스트) 컨텍스트다.
+//
+// Stage 1 범위: user namespace 하나만 만들고 uid/gid 매핑을 넣는다.
+// rootfs 전환, cgroup, 네트워크는 다음 단계에서 붙는다.
+func cmdRun(args []string) error {
+	fs := flag.NewFlagSet("run", flag.ContinueOnError)
+	fs.Usage = func() {
+		fmt.Fprint(os.Stderr, "사용법: gontainer run [옵션] -- <명령> [인자...]\n\n옵션:\n")
+		fs.PrintDefaults()
+	}
+	quiet := fs.Bool("quiet", false, "단계별 관찰 로그를 끈다")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	target := fs.Args()
+	if len(target) == 0 {
+		target = []string{"/bin/sh"}
+	}
+
+	if os.Geteuid() != 0 {
+		return errors.New("root 로 실행해야 합니다 (sudo). 설계문서 3.1 참고")
+	}
+
+	trace := func(format string, a ...any) {
+		if !*quiet {
+			fmt.Fprintf(os.Stderr, "[부모] "+format+"\n", a...)
+		}
+	}
+
+	// 부모 -> 자식 동기화 파이프.
+	//
+	// 자식은 clone 직후 곧바로 깨어나지만 그 시점엔 아직 매핑이 없어서 uid 가
+	// 65534(nobody) 다. 이 상태로 exec 해버리면 영영 nobody 로 굳는다.
+	// 그래서 자식은 이 파이프에서 1바이트를 읽을 때까지 멈춰 있는다.
+	// sleep 은 경합이고, 시그널은 자식이 핸들러를 걸기 전에 도착할 수 있다.
+	// 파이프는 read(2) 가 자연스럽게 블록되고, 부모가 죽으면 EOF 로 구분된다.
+	syncR, syncW, err := os.Pipe()
+	if err != nil {
+		return fmt.Errorf("동기화 파이프 생성: %w", err)
+	}
+	defer syncR.Close()
+	defer syncW.Close()
+
+	// 자기 자신을 컨테이너의 첫 프로세스로 re-exec 한다.
+	// Go 런타임은 이미 멀티스레드라 unshare(CLONE_NEWUSER) 를 쓸 수 없다.
+	// clone(2) 은 fork 와 exec 사이의 싱글스레드 구간에서 일어나므로 안전하다.
+	child := exec.Command("/proc/self/exe", append([]string{containerinit.Subcommand}, target...)...)
+	child.Stdin, child.Stdout, child.Stderr = os.Stdin, os.Stdout, os.Stderr
+	child.ExtraFiles = []*os.File{syncR} // 자식에서는 fd 3
+	// 매핑과 자격 전환은 반드시 clone(2) 과 exec(2) 사이에서 일어나야 한다.
+	//
+	// 이유가 두 겹이다.
+	//   1. 매핑 전의 자식은 호스트 uid 0 이 매핑 범위(100000..165535) 밖이라
+	//      overflowuid(65534, nobody) 로 보인다.
+	//   2. uid != 0 인 프로세스가 exec 하면 capability 가 전부 떨어진다. clone 된
+	//      자식은 새 user namespace 에서 전체 capability 를 받지만, 매핑되기 전에
+	//      exec 이 일어나면 그 자리에서 다 잃는다.
+	//
+	// 그런데 clone 과 exec 사이는 사용자 코드가 도달할 수 없는 구간이다.
+	// Go 런타임만 거기에 끼어들 수 있고, 그래서 이 필드들이 존재한다.
+	// 런타임은 clone -> (부모가 매핑 기록) -> setgroups/setgid/setuid -> exec
+	// 순서로 처리한다.
+	child.SysProcAttr = &syscall.SysProcAttr{
+		Cloneflags:  syscall.CLONE_NEWUSER,
+		UidMappings: []syscall.SysProcIDMap{idmap.Default.SysProcIDMap()},
+		GidMappings: []syscall.SysProcIDMap{idmap.Default.SysProcIDMap()},
+
+		// setgroups 를 살려둔다. root 로 실행하므로 커널이 deny 를 요구하지 않고,
+		// Stage 7 의 systemd 가 보조 그룹을 다룰 수 있어야 한다.
+		// (기본값 false 는 /proc/<pid>/setgroups 에 "deny" 를 쓴다.)
+		GidMappingsEnableSetgroups: true,
+
+		// 새 user namespace 안에서의 uid/gid 0 으로 전환한다.
+		// 호스트에서 보면 100000 이다. 이 전환 시점에는 아직 exec 전이라
+		// capability 가 살아 있어서 setuid 가 허용된다.
+		Credential: &syscall.Credential{Uid: 0, Gid: 0},
+	}
+	if *quiet {
+		child.Env = append(os.Environ(), containerinit.EnvQuiet+"=1")
+	}
+
+	if err := child.Start(); err != nil {
+		return fmt.Errorf("자식 프로세스 생성: %w", err)
+	}
+	pid := child.Process.Pid
+	trace("자식 생성됨 (호스트 기준 pid=%d)", pid)
+	trace("user namespace 매핑 = %q (컨테이너 0..%d <-> 호스트 %d..%d)",
+		idmap.Default.String(), idmap.Default.Size-1,
+		idmap.Default.HostID, idmap.Default.HostID+idmap.Default.Size-1)
+
+	// 자식은 지금 동기화 파이프에서 대기 중이다. 매핑은 이미 Go 런타임이
+	// 처리했으므로, 이 구간은 이후 단계에서 veth 이동 같은 부모 쪽 준비 작업이
+	// 들어갈 자리다.
+
+	// 자식 재개.
+	if _, err := syncW.Write([]byte{1}); err != nil {
+		_ = child.Process.Kill()
+		_, _ = child.Process.Wait()
+		return fmt.Errorf("자식에게 진행 신호 전송: %w", err)
+	}
+	trace("진행 신호 전송, 자식의 exec 대기")
+
+	if err := child.Wait(); err != nil {
+		var ee *exec.ExitError
+		if errors.As(err, &ee) {
+			os.Exit(ee.ExitCode())
+		}
+		return fmt.Errorf("자식 대기: %w", err)
+	}
+	return nil
+}

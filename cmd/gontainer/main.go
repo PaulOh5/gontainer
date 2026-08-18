@@ -18,7 +18,7 @@ import (
 	"github.com/baro/gontainer/internal/containerinit"
 )
 
-const version = "0.1.0-stage0"
+const version = "0.1.0-stage1"
 
 func main() {
 	if err := run(os.Args[1:]); err != nil {
@@ -37,6 +37,12 @@ func run(args []string) error {
 	case containerinit.Subcommand:
 		// 여기부터는 자식 컨텍스트다. 호스트가 아니라 새 namespace 안이다.
 		return containerinit.Run(args[1:])
+
+	case "run":
+		return cmdRun(args[1:])
+
+	case "debug":
+		return cmdDebug(args[1:])
 
 	case "version":
 		fmt.Printf("gontainer %s (go %s)\n", version, goVersion())
@@ -58,11 +64,12 @@ func usage(w *os.File) {
   gontainer <command> [args]
 
 구현된 명령:
+  run -- <cmd>      user namespace 안에서 명령 실행  (Stage 1)
+  debug <target>    학습용 관찰 도구
   version           버전 출력
   help              이 도움말
 
 계획된 명령:
-  run <name>        컨테이너 생성 및 시작      (Stage 1~7)
   exec <name> --    실행 중인 컨테이너에서 명령 실행  (Stage 8)
   list              컨테이너 목록              (Stage 8)
   stop <name>       컨테이너 정지              (Stage 8)
