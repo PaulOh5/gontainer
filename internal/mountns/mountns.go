@@ -46,7 +46,9 @@ func MakeRootPrivate() error {
 // 통째로 떼어내므로 참조할 대상 자체가 사라진다.
 //
 // 호출 전에 MakeRootPrivate 가 끝나 있어야 한다.
-func PivotRoot(rootfs string) error {
+// PivotRoot 의 alreadyMounted 는 rootfs 가 이미 마운트 포인트인지를 뜻한다.
+// idmapped mount 를 move_mount 로 걸었다면 true 다.
+func PivotRoot(rootfs string, alreadyMounted bool) error {
 	rootfs, err := filepath.Abs(rootfs)
 	if err != nil {
 		return fmt.Errorf("rootfs 경로 해석: %w", err)
@@ -54,8 +56,11 @@ func PivotRoot(rootfs string) error {
 
 	// pivot_root 는 새 루트가 "마운트 포인트"일 것을 요구한다. 일반 디렉터리면
 	// EINVAL 이다. rootfs 를 자기 자신에 bind mount 해서 마운트 포인트로 만든다.
-	if err := syscall.Mount(rootfs, rootfs, "", syscall.MS_BIND|syscall.MS_REC, ""); err != nil {
-		return fmt.Errorf("rootfs self-bind (%s): %w", rootfs, err)
+	// idmapped mount 를 이미 걸어둔 경우에는 그것이 곧 마운트 포인트라 불필요하다.
+	if !alreadyMounted {
+		if err := syscall.Mount(rootfs, rootfs, "", syscall.MS_BIND|syscall.MS_REC, ""); err != nil {
+			return fmt.Errorf("rootfs self-bind (%s): %w", rootfs, err)
+		}
 	}
 
 	oldRoot := filepath.Join(rootfs, oldRootName)

@@ -16,6 +16,7 @@ import (
 	"os"
 
 	"github.com/baro/gontainer/internal/containerinit"
+	"github.com/baro/gontainer/internal/idmap"
 )
 
 const version = "0.1.0-stage1"
@@ -34,6 +35,10 @@ func run(args []string) error {
 	}
 
 	switch args[0] {
+	case idmap.HolderSubcommand:
+		// idmap holder. 매핑만 들고 대기하는 껍데기 프로세스다.
+		return idmap.RunHolder()
+
 	case containerinit.Subcommand:
 		// 여기부터는 자식 컨텍스트다. 호스트가 아니라 새 namespace 안이다.
 		return containerinit.Run(args[1:])

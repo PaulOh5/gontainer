@@ -11,6 +11,8 @@ import (
 
 	"github.com/baro/gontainer/internal/containerinit"
 	"github.com/baro/gontainer/internal/idmap"
+	"github.com/baro/gontainer/internal/image"
+	"github.com/baro/gontainer/internal/mountns"
 )
 
 // cmdRun 은 부모(호스트) 컨텍스트다.
@@ -63,7 +65,9 @@ func cmdRun(args []string) error {
 	// clone(2) 은 fork 와 exec 사이의 싱글스레드 구간에서 일어나므로 안전하다.
 	child := exec.Command("/proc/self/exe", append([]string{containerinit.Subcommand}, target...)...)
 	child.Stdin, child.Stdout, child.Stderr = os.Stdin, os.Stdout, os.Stderr
-	child.ExtraFiles = []*os.File{syncR} // 자식에서는 fd 3
+	// ExtraFiles 의 슬라이스 순서가 곧 자식의 fd 번호다 (3 부터).
+	// internal/containerinit 의 syncFD / rootfsFD 상수와 반드시 짝을 맞춰야 한다.
+	child.ExtraFiles = []*os.File{syncR} // fd 3
 	// 매핑과 자격 전환은 반드시 clone(2) 과 exec(2) 사이에서 일어나야 한다.
 	//
 	// 이유가 두 겹이다.
@@ -115,10 +119,32 @@ func cmdRun(args []string) error {
 		if err != nil {
 			return fmt.Errorf("rootfs 경로 해석: %w", err)
 		}
-		if err := prepareRootfs(abs); err != nil {
+		if err := image.Prepare(abs); err != nil {
 			return err
 		}
 		child.Env = append(child.Env, containerinit.EnvRootfs+"="+abs)
+
+		// idmapped mount 는 부모만 만들 수 있다. rootfs 가 놓인 ext4 는 호스트
+		// root 가 initial user namespace 에서 마운트한 것이라, 자식(새 userns)
+		// 에서는 mount_setattr 이 EPERM 이다.
+		//
+		// 매핑을 담을 user namespace 가 필요한데 컨테이너의 것은 아직 없다.
+		// 같은 매핑을 가진 껍데기 namespace 를 따로 만들어 쓴다.
+		holder, err := idmap.NewHolder(idmap.Default, idmap.Default)
+		if err != nil {
+			return err
+		}
+		defer holder.Close()
+		trace("idmap holder 생성, user namespace fd 확보")
+
+		mnt, err := mountns.NewIdmappedMount(abs, holder.NSFd())
+		if err != nil {
+			return err
+		}
+		defer mnt.Close()
+		trace("idmapped mount 준비 완료 (아직 트리에 걸리지 않음)")
+
+		child.ExtraFiles = append(child.ExtraFiles, mnt) // fd 4
 	}
 
 	if err := child.Start(); err != nil {
@@ -148,28 +174,6 @@ func cmdRun(args []string) error {
 			os.Exit(ee.ExitCode())
 		}
 		return fmt.Errorf("자식 대기: %w", err)
-	}
-	return nil
-}
-
-// prepareRootfs 는 부모(호스트 root) 권한이 필요한 준비 작업을 한다.
-//
-// pivot_root 는 옛 루트를 옮겨둘 디렉터리를 rootfs 안에 요구하는데, 자식은
-// 컨테이너 root(호스트 100000)라서 호스트 root 소유인 rootfs 에 디렉터리를
-// 만들 수 없다. 그래서 부모가 미리 만들어둔다.
-//
-// 이 제약 자체가 Stage 3 의 idmapped mount 가 필요한 이유다.
-func prepareRootfs(rootfs string) error {
-	fi, err := os.Stat(rootfs)
-	if err != nil {
-		return fmt.Errorf("rootfs 확인: %w", err)
-	}
-	if !fi.IsDir() {
-		return fmt.Errorf("rootfs 가 디렉터리가 아님: %s", rootfs)
-	}
-	oldRoot := filepath.Join(rootfs, ".oldroot")
-	if err := os.MkdirAll(oldRoot, 0o700); err != nil {
-		return fmt.Errorf("pivot_root 용 %s 생성: %w", oldRoot, err)
 	}
 	return nil
 }

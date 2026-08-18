@@ -166,8 +166,31 @@ rootfs tarball의 파일은 uid 0 소유로 전개된다. 컨테이너의 uid 0�
 3. `mount_setattr(fd, "", AT_EMPTY_PATH|AT_RECURSIVE, {attr_set: MOUNT_ATTR_IDMAP, userns_fd: <holder fd>})`
 4. `move_mount(fd, "", -1, target, MOVE_MOUNT_F_EMPTY_PATH)`
 
-Stage 3 착수 시 rootfs가 놓인 파일시스템(`/dev/sda1`)이 idmapped mount를 지원하는지
-먼저 확인한다. 미지원이면 chown 폴백으로 전환하고 그 사실을 문서에 남긴다.
+**ext4 지원 확인됨.** chown 폴백은 불필요해졌다.
+
+> **Stage 3에서 추가로 밝혀진 것.**
+>
+> **전파 속성도 함께 못박아야 한다.** `open_tree(OPEN_TREE_CLONE)`은 원본의 전파
+> 속성까지 복제한다. 부모의 mount namespace에서 `/`는 shared이므로 그 서브트리
+> 복제본도 shared가 되고, 자식의 `MakeRootPrivate`는 그 시점에 존재하던 마운트만
+> 끊으므로 나중에 `move_mount`로 들어온 이 마운트는 shared인 채로 남는다.
+> 그 상태에서는 `pivot_root`가 `EINVAL`이다. `mount_setattr`의 `Propagation`
+> 필드에 `MS_PRIVATE`를 함께 지정해 해결한다.
+>
+> **변환은 전부 0으로 만드는 것이 아니라 범위 시프트다.** 디스크의 uid 0은
+> 컨테이너의 0으로, 33은 33으로, 1000은 1000으로 보인다. 이미지가 의도한
+> 소유권 체계가 그대로 복원되며, `www-data`나 `ubuntu` 같은 계정이 살아 있어야
+> Stage 7의 systemd 서비스들이 뜬다.
+>
+> **변환은 양방향이다.** 컨테이너 root가 만든 파일은 디스크에 uid 0으로 저장된다.
+> 이미지의 소유권 체계가 일관되게 유지되므로 다른 매핑을 쓰는 컨테이너에서도
+> 동일하게 root로 보인다 — 이미지 공유가 성립하는 이유다.
+
+> **알려진 공백: 이미지 공유와 동시 쓰기.** idmapped mount는 하나의 이미지를 여러
+> 컨테이너가 공유할 수 있게 하지만, 지금 설계 그대로면 두 컨테이너가 같은 파일에
+> 쓰면 서로를 덮어쓴다. 실제 런타임은 overlayfs나 컨테이너별 사본으로 해결한다.
+> 컨테이너를 하나만 돌리는 동안에는 드러나지 않으며, 여러 개를 다루는 Stage 8에서
+> 정면으로 마주치게 된다.
 
 ### 3.4 /dev 구성 — 이미지의 노드를 그대로 사용
 
@@ -283,6 +306,16 @@ NAT / forwarding 설정까지 직접 다루는 것이 학습 목표이며, Incus
 - 학습: rootfs 소유권 문제의 본질, `open_tree` / `mount_setattr` / `move_mount`,
   userns fd가 필요한 이유, LXC가 과거에 chown하던 이유
 - 구현: idmap holder 프로세스, `internal/mountns`의 idmapped 경로
+
+> **작업 주체가 부모와 자식으로 갈린다.** `mount_setattr(MOUNT_ATTR_IDMAP)`은
+> 그 파일시스템이 마운트된 user namespace에서 `CAP_SYS_ADMIN`을 요구한다.
+> rootfs가 놓인 ext4는 호스트 root가 initial user namespace에서 마운트한
+> 것이므로 **자식은 만들 수 없다**. 반대로 `move_mount`를 부모가 하면 호스트의
+> 마운트 트리를 오염시킨다. 그래서 부모가 만들어 `ExtraFiles`로 fd를 넘기고
+> 자식이 거는 구조가 된다 (`syncR`이 fd 3, mount fd가 fd 4).
+>
+> `move_mount`의 결과가 곧 마운트 포인트이므로 `pivot_root`용 self-bind가
+> 불필요해진다.
 - **검증**: 호스트 `ls -n rootfs` -> uid 0 / 컨테이너 `ls -n /` -> uid 0 (chown 없이) /
   `stat` 비교
 

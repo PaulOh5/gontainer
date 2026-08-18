@@ -33,9 +33,13 @@ const EnvQuiet = "GONTAINER_QUIET"
 // argv 는 사용자가 실행할 명령이 차지하므로 환경변수로 넘긴다.
 const EnvRootfs = "GONTAINER_ROOTFS"
 
-// syncFD 는 부모가 ExtraFiles[0] 으로 넘겨준 동기화 파이프의 fd 다.
-// 0,1,2 가 stdin/stdout/stderr 이므로 첫 ExtraFiles 는 3 이 된다.
-const syncFD = 3
+// 부모가 ExtraFiles 로 넘겨준 fd 들. 0,1,2 가 stdin/stdout/stderr 이므로
+// ExtraFiles[i] 는 fd 3+i 가 된다. cmd/gontainer/run.go 의 슬라이스 순서와
+// 반드시 일치해야 하며, 어긋나도 컴파일러는 아무 경고를 주지 않는다.
+const (
+	syncFD   = 3 // 부모의 진행 신호를 기다리는 파이프
+	rootfsFD = 4 // idmapped mount (rootfs 를 지정한 경우에만 존재)
+)
 
 // Run 은 자식 컨텍스트의 진입점이다. 성공하면 돌아오지 않는다 (exec 으로 교체됨).
 func Run(args []string) error {
@@ -116,7 +120,20 @@ func setupMounts(trace func(string, ...any)) error {
 		return nil
 	}
 
-	if err := mountns.PivotRoot(rootfs); err != nil {
+	// 부모가 만들어 넘긴 idmapped mount 를 rootfs 경로에 건다.
+	// 이 시점부터 컨테이너는 이미지 파일을 자기 uid 체계로 보게 된다.
+	// 건 결과가 곧 마운트 포인트라서 pivot_root 용 self-bind 도 불필요해진다.
+	idmapped := false
+	if f := os.NewFile(rootfsFD, "idmapped-rootfs"); f != nil {
+		if err := mountns.AttachIdmappedRoot(int(f.Fd()), rootfs); err != nil {
+			return err
+		}
+		f.Close()
+		idmapped = true
+		trace("idmapped mount 부착 완료 — 이미지 소유권이 컨테이너 기준으로 변환된다")
+	}
+
+	if err := mountns.PivotRoot(rootfs, idmapped); err != nil {
 		return err
 	}
 	trace("pivot_root 완료: %s", rootfs)
