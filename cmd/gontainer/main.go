@@ -1,0 +1,74 @@
+// Command gontainer is a from-scratch unprivileged system container runtime.
+//
+// 이 바이너리는 두 가지 역할로 실행된다.
+//
+//   - 부모: 호스트에서 도는 관리자. namespace/cgroup/네트워크를 준비한다.
+//   - 자식: "gontainer __init" 으로 자기 자신을 re-exec 한 것. 새로 만들어진
+//     namespace 안에서 돌며, 최종적으로 컨테이너의 /sbin/init 으로 교체된다.
+//
+// Go 런타임은 main() 진입 시점에 이미 멀티스레드인데 unshare(CLONE_NEWUSER)는
+// 싱글스레드 프로세스만 호출할 수 있다. 그래서 in-process 로 namespace 를 만들 수
+// 없고, 이 re-exec 구조가 강제된다. 자세한 내용은 internal/containerinit 참고.
+package main
+
+import (
+	"fmt"
+	"os"
+
+	"github.com/baro/gontainer/internal/containerinit"
+)
+
+const version = "0.1.0-stage0"
+
+func main() {
+	if err := run(os.Args[1:]); err != nil {
+		fmt.Fprintf(os.Stderr, "gontainer: %v\n", err)
+		os.Exit(1)
+	}
+}
+
+func run(args []string) error {
+	if len(args) == 0 {
+		usage(os.Stderr)
+		return fmt.Errorf("서브커맨드가 필요합니다")
+	}
+
+	switch args[0] {
+	case containerinit.Subcommand:
+		// 여기부터는 자식 컨텍스트다. 호스트가 아니라 새 namespace 안이다.
+		return containerinit.Run(args[1:])
+
+	case "version":
+		fmt.Printf("gontainer %s (go %s)\n", version, goVersion())
+		return nil
+
+	case "help", "-h", "--help":
+		usage(os.Stdout)
+		return nil
+
+	default:
+		return fmt.Errorf("알 수 없는 서브커맨드: %q (gontainer help 참고)", args[0])
+	}
+}
+
+func usage(w *os.File) {
+	fmt.Fprint(w, `gontainer - 밑바닥부터 만드는 unprivileged system container 런타임
+
+사용법:
+  gontainer <command> [args]
+
+구현된 명령:
+  version           버전 출력
+  help              이 도움말
+
+계획된 명령:
+  run <name>        컨테이너 생성 및 시작      (Stage 1~7)
+  exec <name> --    실행 중인 컨테이너에서 명령 실행  (Stage 8)
+  list              컨테이너 목록              (Stage 8)
+  stop <name>       컨테이너 정지              (Stage 8)
+  delete <name>     컨테이너 삭제              (Stage 8)
+
+이 바이너리는 root 로 실행해야 한다. 컨테이너 내부의 uid 0 은 호스트 uid 100000 에
+매핑된다 (unprivileged container).
+`)
+}

@@ -1,0 +1,314 @@
+# gontainer — Go로 만드는 unprivileged system container 런타임
+
+- 작성일: 2026-08-18
+- 상태: 설계 확정 대기
+- 대상 호스트: Ubuntu 24.04.4 LTS, 커널 6.8.0-106-generic, x86_64
+
+## 1. 목적
+
+Go로 system container 런타임을 밑바닥부터 구현하면서 리눅스 컨테이너의 동작 원리를
+직접 익힌다. 최종 산출물은 unprivileged 컨테이너 안에서 **systemd를 PID 1로 부팅**하고
+`run / exec / list / stop / delete` 생명주기를 지원하는 CLI다.
+
+기존 런타임(LXC, Incus, runc)을 호출하지 않는다. 같은 머신에서 Incus가 동작 중이므로
+우리가 만든 컨테이너와 Incus 컨테이너를 나란히 비교하는 레퍼런스로 활용한다.
+
+**비목표**: OCI 런타임 스펙 준수, 이미지 레지스트리, 멀티 아키텍처, 프로덕션 사용.
+
+## 2. 사전 조사 결과 (실측)
+
+설계에 앞서 호스트에서 검증한 사실이다. 이 결과가 아래 설계 결정의 근거다.
+
+| 항목 | 결과 |
+|---|---|
+| `/etc/subuid`, `/etc/subgid` | `baro:100000:65536` |
+| `newuidmap` / `newgidmap` | setuid 설치됨 (모델 A에서는 미사용, 3.1 참조) |
+| cgroup 계층 | cgroup v2 단일 계층 (`cgroup2fs`) |
+| cgroup 위임 | `user@1000.service`가 `baro` 소유, `cpu memory pids` 위임 (`cpuset` 없음) |
+| idmapped mount | 커널 6.8이므로 `mount_setattr(MOUNT_ATTR_IDMAP)` 사용 가능 |
+| unprivileged 네트워킹 도구 | `pasta`, `slirp4netns` 설치됨 (모델 A에서는 미사용) |
+| Go | **미설치** |
+| liblxc 개발 헤더 | 없음 (사용 안 함) |
+
+### 2.1 AppArmor 제약 — 핵심 발견
+
+Ubuntu 24.04는 `kernel.apparmor_restrict_unprivileged_userns=1`이 기본값이다.
+`/etc/apparmor.d/unprivileged_userns` 프로파일의 내용:
+
+```
+profile unprivileged_userns {
+     audit deny capability,
+     ...
+     allow userns,
+}
+```
+
+`audit deny capability`는 CAP_SYS_ADMIN을 포함한 **모든 capability를 거부**한다.
+비특권 프로세스가 user namespace를 만들면 이 프로파일로 강제 전환되므로,
+그 안에서는 `mount()` 계열이 전부 실패한다.
+
+실측 비교:
+
+| userns 생성 주체 | AppArmor 프로파일 | CapEff | `mount()` |
+|---|---|---|---|
+| root | `unconfined` | `000001ffffffffff` | 성공 |
+| 비특권 사용자 | `unprivileged_userns (enforce)` | 없음 | `Permission denied` |
+
+```
+$ unshare -Um --map-auto --map-root-user sh -c 'mount -t tmpfs none /mnt'
+unshare: cannot change root filesystem propagation: Permission denied
+
+$ sudo unshare -Um --map-root-user sh -c 'mount -t tmpfs none /mnt && echo MOUNT_OK'
+MOUNT_OK
+```
+
+**결론**: 완전 rootless(관리 프로세스도 비특권) 경로는 전용 AppArmor 프로파일 설치라는
+호스트 보안 설정 변경을 요구한다. 이 프로젝트는 그 변경 없이 진행 가능한
+"root 관리자 + unprivileged 컨테이너" 모델을 택한다 (3.1 참조).
+
+## 3. 설계 결정
+
+### 3.1 권한 모델 — root 관리자 + unprivileged 컨테이너
+
+`gontainer` 바이너리는 root로 실행하고, 컨테이너 내부의 uid 0은 호스트 uid 100000에
+매핑한다. 이것이 LXC/Incus가 "unprivileged container"라고 부르는 기본 모델이다.
+
+- 호스트 보안 설정 변경 불필요
+- veth + bridge, idmapped mount, 전체 cgroup 트리, systemd PID 1이 모두 정석 경로로 동작
+- 같은 머신의 Incus 컨테이너와 직접 비교 가능
+
+매핑: 컨테이너 `0..65535` → 호스트 `100000..165535` (uid, gid 동일)
+
+이 범위는 `/etc/subuid`의 `baro:100000:65536`과 일부러 동일하게 잡았다. root로 실행하므로
+`newuidmap` / `newgidmap` setuid 헬퍼는 필요 없고 `/proc/<pid>/uid_map`에 직접 write하지만,
+범위를 재사용하면 호스트에서 이미 예약된 구간이라 다른 용도와 충돌하지 않는다.
+
+### 3.2 프로세스 구조 — self re-exec
+
+Go 런타임은 `main()` 진입 시점에 이미 멀티스레드다. 반면 `unshare(CLONE_NEWUSER)`는
+싱글스레드 프로세스만 호출할 수 있다. 따라서 in-process로 namespace를 만들 수 없고,
+runc와 동일한 self re-exec 패턴이 강제된다.
+
+```
+gontainer run demo
+  |
+[parent]  spec 로드 -> rootfs 준비 -> cgroup 생성 -> veth pair 생성
+  |
+  +- exec.Command("/proc/self/exe", "__init")
+  |     SysProcAttr{
+  |       Cloneflags: CLONE_NEWUSER|NEWNS|NEWPID|NEWNET|NEWUTS|NEWIPC|NEWCGROUP,
+  |       UseCgroupFD: true, CgroupFD: <fd>,      // clone3(CLONE_INTO_CGROUP)
+  |     }
+  |     + 동기화 파이프 2개 (parent->child "proceed", child->parent "error")
+  |
+[parent]  /proc/<pid>/uid_map, /proc/<pid>/gid_map 직접 write
+[parent]  veth 한쪽을 자식 netns로 이동
+[parent]  파이프로 "proceed" 전송
+  |
+[child]   매핑 완료 대기 -> mount 준비 -> pivot_root -> /proc /sys /dev
+          -> sethostname -> exec /sbin/init        // systemd가 PID 1
+```
+
+`SysProcAttr.UidMappings`를 쓰면 Go가 매핑을 대신 써주지만 **직접 write한다**. 이유는 둘:
+
+1. 매핑 / veth 이동 / cgroup 배치의 **순서를 통제**해야 한다.
+2. uid_map 포맷과 `setgroups` 규칙이 이 실습의 학습 대상 그 자체다.
+
+### 3.3 rootfs 소유권 — idmapped mount
+
+rootfs tarball의 파일은 uid 0 소유로 전개된다. 컨테이너의 uid 0은 호스트 uid 100000이므로
+그대로 두면 컨테이너 안에서 모든 파일이 `nobody` 소유로 보인다.
+
+두 가지 해법 중 **idmapped mount**를 택한다.
+
+| | chown -R | idmapped mount (채택) |
+|---|---|---|
+| 방식 | rootfs 전체를 100000:100000으로 변경 | 커널이 마운트 단위로 uid를 시프트 |
+| 이미지 공유 | 불가 (컨테이너마다 사본 필요) | 가능 |
+| 소요 시간 | rootfs 크기에 비례 | 상수 |
+| 학습 가치 | 낮음 | `open_tree` / `mount_setattr` / `move_mount` |
+
+구현 순서:
+
+1. 매핑 전용 "holder" 프로세스를 `CLONE_NEWUSER`로 띄우고 uid_map을 써둔 뒤,
+   `/proc/<holder>/ns/user` fd를 확보한다. (idmapped mount에는 userns fd가 필요한데,
+   컨테이너 본체는 아직 없으므로 별도 holder가 필요하다. Incus도 같은 구조다.)
+2. `open_tree(AT_FDCWD, rootfs, OPEN_TREE_CLONE|AT_RECURSIVE|OPEN_TREE_CLOEXEC)`
+3. `mount_setattr(fd, "", AT_EMPTY_PATH|AT_RECURSIVE, {attr_set: MOUNT_ATTR_IDMAP, userns_fd: <holder fd>})`
+4. `move_mount(fd, "", -1, target, MOVE_MOUNT_F_EMPTY_PATH)`
+
+Stage 3 착수 시 rootfs가 놓인 파일시스템(`/dev/sda1`)이 idmapped mount를 지원하는지
+먼저 확인한다. 미지원이면 chown 폴백으로 전환하고 그 사실을 문서에 남긴다.
+
+### 3.4 /dev 구성 — bind mount
+
+user namespace 안에서는 root라도 `mknod`로 디바이스 노드를 만들 수 없다.
+따라서 `/dev`는 tmpfs를 올린 뒤 호스트의 노드를 bind mount한다.
+
+- bind: `null`, `zero`, `full`, `random`, `urandom`, `tty`
+- `devpts`: `mount -t devpts -o newinstance,ptmxmode=0666,mode=0620,gid=5`
+- `/dev/ptmx`: `pts/ptmx`로 symlink
+- `/dev/shm`, `/dev/mqueue`: tmpfs
+
+### 3.5 네트워크 — 전용 브리지 gontbr0
+
+`incusbr0`을 재사용하지 않고 `gontbr0`을 직접 만든다. 브리지 생성 / 주소 할당 /
+NAT / forwarding 설정까지 직접 다루는 것이 학습 목표이며, Incus와 자원이 섞이지 않아
+정리가 깔끔하다.
+
+- 대역: `10.100.0.0/24`, 게이트웨이 `10.100.0.1`
+- 주소 할당: 정적 (DHCP 서버는 범위 밖)
+- 구현은 2단계: **(a)** `os/exec`로 `ip` 명령을 호출해 먼저 동작시키고,
+  **(b)** `github.com/vishvananda/netlink`로 교체하며 차이를 확인한다.
+  네트워크 문제와 netlink API 문제가 동시에 터지는 상황을 피하기 위함이다.
+
+### 3.6 rootfs 이미지
+
+`https://cloud-images.ubuntu.com/releases/24.04/release/ubuntu-24.04-server-cloudimg-amd64-root.tar.xz`
+(약 218MB, 응답 확인됨). tar로 바로 전개되고 추가 의존성이 없으며 systemd를 포함한다.
+
+## 4. 저장소 구조
+
+```
+/home/baro/lxc/
+├── go.mod                         module github.com/baro/gontainer
+├── cmd/gontainer/main.go          CLI 진입점 (+ 숨은 __init 서브커맨드)
+├── internal/
+│   ├── spec/                      컨테이너 설정 JSON: name, rootfs, idmap, limits, net
+│   ├── idmap/                     subuid 파싱, 매핑 계산, uid_map/gid_map write
+│   ├── image/                     rootfs 다운로드 및 전개
+│   ├── mountns/                   propagation, bind, pivot_root, /proc /sys /dev, idmapped mount
+│   ├── cgroup/                    cgroup v2 생성/제한/정리
+│   ├── network/                   veth, bridge, netns 이동, NAT
+│   ├── container/                 생명주기 + state 저장
+│   └── containerinit/             자식 프로세스 쪽 코드 (re-exec 대상)
+├── scripts/verify-stage*.sh       단계별 스모크 테스트
+└── docs/superpowers/specs/
+```
+
+패키지 경계의 원칙은 **"부모 컨텍스트에서 호출되는가, 자식 컨텍스트에서 호출되는가"**다.
+`containerinit`만 자식 쪽이고 나머지는 전부 부모 쪽이다. 이 구분이 흐려지면
+"어느 namespace에서 도는 코드인지" 알 수 없어져 디버깅이 불가능해진다.
+
+컨테이너 상태: `/var/lib/gontainer/<name>/state.json` (init PID, ns 경로, 할당 IP, cgroup 경로)
+
+## 5. 구현 단계
+
+각 단계는 **돌아가는 결과물 + 검증 명령**으로 끝난다. 진행 방식은 단계마다
+`원리 설명 -> 구현 -> 실제 실행으로 검증`이다.
+
+### Stage 0 — 준비
+
+- Go 설치: 공식 tarball을 `/usr/local/go`에 설치 (apt의 1.22보다 최신).
+  `SysProcAttr.UseCgroupFD`가 Go 1.22 이상을 요구한다 (Stage 4에서 실제 확인).
+- `go.mod`, CLI 스켈레톤, `golang.org/x/sys/unix` 의존성
+- rootfs 다운로드 및 전개
+- **검증**: `gontainer version`, `ls rootfs/sbin/init`
+
+### Stage 1 — user namespace + idmap
+
+- 학습: `CLONE_NEWUSER`, uid_map 포맷(`<inner> <outer> <count>`), `setgroups` 규칙,
+  `/etc/subuid`, self re-exec 패턴, Go 멀티스레드 제약
+- 구현: `internal/idmap`, `internal/containerinit` 골격, 동기화 파이프
+- **검증**: 컨테이너에서 `id` -> uid 0 / 호스트에서 `ps -o uid` -> 100000 /
+  `cat /proc/<pid>/uid_map` 내용 확인
+
+### Stage 2 — mount namespace + pivot_root
+
+- 학습: mount propagation(`MS_PRIVATE`를 왜 먼저 걸어야 하는가), bind mount,
+  `pivot_root` vs `chroot`, old root 분리
+- 구현: `internal/mountns` — `MS_PRIVATE` -> rootfs self-bind -> `pivot_root` ->
+  `/proc` `/sys` 마운트 -> old root `MNT_DETACH`
+- **검증**: 컨테이너에서 `cat /etc/os-release` -> Ubuntu 24.04 /
+  호스트 `mount` 출력이 오염되지 않았는지 확인
+
+### Stage 3 — idmapped mount
+
+- 학습: rootfs 소유권 문제의 본질, `open_tree` / `mount_setattr` / `move_mount`,
+  userns fd가 필요한 이유, LXC가 과거에 chown하던 이유
+- 구현: idmap holder 프로세스, `internal/mountns`의 idmapped 경로
+- **검증**: 호스트 `ls -n rootfs` -> uid 0 / 컨테이너 `ls -n /` -> uid 0 (chown 없이) /
+  `stat` 비교
+
+### Stage 4 — cgroup v2
+
+- 학습: 통합 계층, `cgroup.subtree_control`, no-internal-process 규칙,
+  `memory.max` / `pids.max` / `cpu.max`, `CLONE_INTO_CGROUP`
+- 구현: `internal/cgroup`, `--memory` / `--pids` / `--cpu` 플래그
+- **검증**: `--memory 512M`로 실행 후 메모리 초과 유발 -> OOM kill 확인,
+  `memory.current` 관찰
+
+### Stage 5 — 나머지 namespace + PID 1 의무
+
+- 학습: pid / uts / ipc / cgroup namespace, 좀비 프로세스 수거,
+  PID 1은 기본 시그널 동작이 없다는 점
+- 구현: `containerinit`에 `SIGCHLD` 수거 루프와 시그널 포워딩
+- **검증**: 컨테이너 `ps -e`에서 PID 1 확인 / 호스트에서 `nsenter`로 교차 확인 /
+  고아 프로세스를 만들어 좀비가 남지 않는지 확인
+
+### Stage 6 — veth + bridge
+
+- 학습: veth pair, netns 간 인터페이스 이동, 브리지, NAT, ip_forward
+- 구현: `internal/network` — (a) `ip` 명령 호출 -> (b) netlink 라이브러리로 교체
+- **검증**: 컨테이너에서 `ping -c1 8.8.8.8` / 호스트 <-> 컨테이너 양방향 통신 /
+  `gontbr0`에 veth가 붙었는지 확인
+
+### Stage 7 — systemd PID 1
+
+- 학습: systemd가 컨테이너에서 요구하는 조건들
+  - `container=` 환경변수 (없으면 systemd가 실기기로 오인)
+  - `/run`, `/run/lock` tmpfs
+  - cgroup namespace 안의 쓰기 가능한 `/sys/fs/cgroup`
+  - 3.4의 `/dev` 구성
+  - `SIGRTMIN+3`(37) = poweroff 규약
+- 구현: `containerinit`의 systemd 전용 준비 경로
+- **검증**: `gontainer exec demo -- systemctl is-system-running` /
+  `systemctl list-units --failed` / `journalctl` 동작
+
+### Stage 8 — 생명주기 완성
+
+- 학습: `setns`, PID namespace는 setns 후 fork가 필요하다는 점, state 관리
+- 구현: `exec`, `list`, `stop`(SIGRTMIN+3 -> 타임아웃 -> SIGKILL), `delete`
+- **`exec` 구현 방식**: `setns(CLONE_NEWUSER)` 역시 싱글스레드 프로세스만 호출할 수 있어
+  순수 Go로는 user namespace 참여가 불가능하다 (3.2와 같은 제약). **util-linux `nsenter`에
+  위임**한다 — 싱글스레드 C 프로그램이므로 제약을 받지 않고, cgo 없이 즉시 동작한다.
+  `lxc-attach`가 하는 일과 실질적으로 같다.
+  대안 두 가지는 채택하지 않되 이유를 기록해둔다.
+  - cgo constructor로 Go 런타임 시작 전에 setns (runc 방식): 정석이지만 cgo를 도입해야 하고
+    빌드가 복잡해진다. 시간이 남으면 마지막에 교체 과제로 시도한다.
+  - user namespace를 건너뛰고 나머지 ns만 진입: 구현은 가장 쉬우나 exec된 프로세스가
+    호스트 root 권한으로 돌아 컨테이너의 권한 모델을 깨뜨린다.
+- **검증**: run -> exec -> list -> stop -> delete 전체 왕복, 자원 잔여물 없음
+
+## 6. 에러 처리
+
+**cleanup 스택**: 각 단계에서 생성한 자원(cgroup 디렉터리, veth, 마운트, state 디렉터리)을
+`defer`로 역순 해제한다. 중간 실패 시 호스트에 잔여물이 남지 않아야 한다.
+이 장치가 없으면 반복 실행 과정에서 veth와 cgroup이 계속 누적된다.
+
+**자식 -> 부모 에러 전파**: 자식은 `pivot_root` 전후로 stderr를 신뢰할 수 없다.
+전용 파이프로 에러 문자열을 부모에 전달하고, 부모는 자식이 죽었을 때 그 문자열을 보고한다.
+
+## 7. 테스트
+
+대부분의 코드가 root 권한과 커널 기능을 요구하므로 순수 단위 테스트로는 커버되지 않는다.
+두 층으로 나눈다.
+
+- **`go test`** — 순수 함수만: subuid 파싱, 매핑 계산, spec 검증, cgroup 값 포맷팅
+- **`scripts/verify-stageN.sh`** — 실제로 컨테이너를 띄우고 호스트와 컨테이너 양쪽에서
+  관찰하는 스모크 테스트. 단계가 쌓여도 이전 단계가 깨지지 않았는지 확인하는 회귀 장치다.
+
+## 8. 세션 분할
+
+| 세션 | 범위 |
+|---|---|
+| 1 | Stage 0-2 (준비, user ns, pivot_root) |
+| 2 | Stage 3-5 (idmapped mount, cgroup, PID 1) |
+| 3 | Stage 6-7 (네트워크, systemd) |
+| 4 | Stage 8 (생명주기 완성) |
+
+각 세션 끝에 동작하는 결과물이 남는다.
+
+구현 계획(implementation plan)은 세션 단위로 따로 작성한다. 8개 단계를 한 계획에 담으면
+너무 커서 검토가 불가능하고, 앞 단계의 실측 결과가 뒤 단계 설계를 바꾸기 때문이다.
+**우선 세션 1 (Stage 0-2)에 대한 계획만 작성한다.**
