@@ -169,15 +169,20 @@ rootfs tarball의 파일은 uid 0 소유로 전개된다. 컨테이너의 uid 0�
 Stage 3 착수 시 rootfs가 놓인 파일시스템(`/dev/sda1`)이 idmapped mount를 지원하는지
 먼저 확인한다. 미지원이면 chown 폴백으로 전환하고 그 사실을 문서에 남긴다.
 
-### 3.4 /dev 구성 — bind mount
+### 3.4 /dev 구성 — 이미지의 노드를 그대로 사용
 
-user namespace 안에서는 root라도 `mknod`로 디바이스 노드를 만들 수 없다.
-따라서 `/dev`는 tmpfs를 올린 뒤 호스트의 노드를 bind mount한다.
+> **Stage 2에서 정정됨.** 최초 설계는 "`/dev`에 tmpfs를 올리고 호스트의 노드를
+> bind mount한다"였다. 전제는 맞다 — user namespace 안에서는 root라도 `mknod`가
+> `EPERM`이다 (실측 확인). 그러나 **이미 존재하는 노드를 여는 데는 아무 제약이
+> 없고**, cloud image rootfs에는 `console`, `null`, `zero`, `full`, `random`,
+> `urandom`이 이미 들어 있다. tmpfs로 덮지 않으면 bind mount 목록 자체가 불필요하다.
+> LXC가 bind mount를 하는 것은 tmpfs `/dev`를 쓰기 때문이다.
 
-- bind: `null`, `zero`, `full`, `random`, `urandom`, `tty`
-- `devpts`: `mount -t devpts -o newinstance,ptmxmode=0666,mode=0620,gid=5`
-- `/dev/ptmx`: `pts/ptmx`로 symlink
-- `/dev/shm`, `/dev/mqueue`: tmpfs
+`/dev`는 rootfs가 제공하는 것을 그대로 쓴다. 추가로 마운트가 필요한 것만 올린다.
+
+- `devpts`: `mount -t devpts -o newinstance,ptmxmode=0666,mode=0620,gid=5` (Stage 7)
+- `/dev/shm`: tmpfs (Stage 7)
+- `/dev/mqueue`: 이미지에 없음. systemd가 요구하면 Stage 7에서 추가
 
 ### 3.5 네트워크 — 전용 브리지 gontbr0
 
@@ -251,6 +256,28 @@ NAT / forwarding 설정까지 직접 다루는 것이 학습 목표이며, Incus
 - **검증**: 컨테이너에서 `cat /etc/os-release` -> Ubuntu 24.04 /
   호스트 `mount` 출력이 오염되지 않았는지 확인
 
+> **PID/NET namespace가 이 단계로 앞당겨졌다.** 커널은 user namespace 안에서
+> procfs를 마운트할 때 **pid namespace를 소유한 user namespace**에서
+> `CAP_SYS_ADMIN`을 요구하고, sysfs에 대해서는 **net namespace**에 같은 조건을
+> 요구한다. 새 user namespace는 자기와 함께 생성된 namespace만 소유하므로,
+> `CLONE_NEWPID`와 `CLONE_NEWNET`을 같은 `clone` 호출에 넣지 않으면 `/proc`과
+> `/sys` 둘 다 `EPERM`이다. 실측으로 정확히 갈렸다.
+>
+> | 추가 namespace | `/proc` | `/sys` |
+> |---|---|---|
+> | 없음 | EPERM | EPERM |
+> | `pid` | 성공 | EPERM |
+> | `net` | EPERM | 성공 |
+> | `pid` + `net` | 성공 | 성공 |
+>
+> 따라서 Stage 5와 6에서는 namespace **생성**이 아니라 그 namespace를 쓸모 있게
+> 만드는 작업만 남는다.
+
+> **`pivot_root`의 put_old 디렉터리는 부모가 만든다.** 자식은 컨테이너 root
+> (호스트 100000)라서 호스트 root 소유인 rootfs에 디렉터리를 만들 수 없다.
+> `cmd/gontainer/run.go`의 `prepareRootfs`가 담당한다. 같은 이유로 컨테이너는
+> rootfs 어디에도 쓸 수 없다 — 이 제약이 Stage 3의 동기다.
+
 ### Stage 3 — idmapped mount
 
 - 학습: rootfs 소유권 문제의 본질, `open_tree` / `mount_setattr` / `move_mount`,
@@ -269,8 +296,9 @@ NAT / forwarding 설정까지 직접 다루는 것이 학습 목표이며, Incus
 
 ### Stage 5 — 나머지 namespace + PID 1 의무
 
-- 학습: pid / uts / ipc / cgroup namespace, 좀비 프로세스 수거,
+- 학습: uts / ipc / cgroup namespace, 좀비 프로세스 수거,
   PID 1은 기본 시그널 동작이 없다는 점
+  (pid namespace 생성 자체는 Stage 2에서 이미 이루어졌다)
 - 구현: `containerinit`에 `SIGCHLD` 수거 루프와 시그널 포워딩
 - **검증**: 컨테이너 `ps -e`에서 PID 1 확인 / 호스트에서 `nsenter`로 교차 확인 /
   고아 프로세스를 만들어 좀비가 남지 않는지 확인
@@ -278,6 +306,8 @@ NAT / forwarding 설정까지 직접 다루는 것이 학습 목표이며, Incus
 ### Stage 6 — veth + bridge
 
 - 학습: veth pair, netns 간 인터페이스 이동, 브리지, NAT, ip_forward
+  (net namespace 생성 자체는 Stage 2에서 이미 이루어졌다. 여기서는 그 안에
+  인터페이스를 넣고 경로를 만드는 일을 한다)
 - 구현: `internal/network` — (a) `ip` 명령 호출 -> (b) netlink 라이브러리로 교체
 - **검증**: 컨테이너에서 `ping -c1 8.8.8.8` / 호스트 <-> 컨테이너 양방향 통신 /
   `gontbr0`에 veth가 붙었는지 확인
