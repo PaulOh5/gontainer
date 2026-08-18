@@ -137,7 +137,11 @@ gontainer run demo
 >
 > 순서 통제는 별도의 **동기화 파이프**로 유지한다. 자식은 exec 직후 fd 3에서
 > 1바이트를 기다리므로, 부모는 그 사이에 veth 이동 등 준비 작업을 할 수 있다.
-> `internal/idmap`의 직접 write 경로는 Stage 3의 idmap holder 프로세스에서 쓰인다.
+>
+> 살아 있는 프로세스에 매핑을 넣으려면 `/proc/<pid>/uid_map`에 직접 write하는
+> 경로가 여전히 필요하다 — 3.3의 idmap holder가 그런 경우다. 다만 그 코드는
+> 실제로 필요해지는 Stage 3에서 작성한다. 쓰이지 않는 코드를 미리 두면 검증되지
+> 않은 채로 남아 잘못 참조되기 쉽다.
 
 ### 3.3 rootfs 소유권 — idmapped mount
 
