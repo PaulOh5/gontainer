@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"syscall"
 
 	"github.com/baro/gontainer/internal/containerinit"
@@ -23,6 +24,7 @@ func cmdRun(args []string) error {
 		fs.PrintDefaults()
 	}
 	quiet := fs.Bool("quiet", false, "단계별 관찰 로그를 끈다")
+	rootfs := fs.String("rootfs", "", "컨테이너 루트로 쓸 디렉터리 (비우면 호스트 루트를 그대로 쓴다)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -76,7 +78,21 @@ func cmdRun(args []string) error {
 	// 런타임은 clone -> (부모가 매핑 기록) -> setgroups/setgid/setuid -> exec
 	// 순서로 처리한다.
 	child.SysProcAttr = &syscall.SysProcAttr{
-		Cloneflags:  syscall.CLONE_NEWUSER,
+		// CLONE_NEWNS 를 Cloneflags 로 넣으면 Go 는 / 를 MS_PRIVATE 로 만들어주지
+		// 않는다 (Unshareflags 경로에서만 해준다). 전파 차단은 자식이 직접 한다.
+		// internal/mountns.MakeRootPrivate 참고.
+		//
+		// PID/NET namespace 가 여기 있는 것은 커널이 강제하기 때문이다. user
+		// namespace 안에서 procfs 를 마운트하려면 pid namespace 를 소유한
+		// user namespace 에서 CAP_SYS_ADMIN 이 있어야 하고, sysfs 는 net
+		// namespace 에 대해 같은 조건을 요구한다. 새 user namespace 는 자기와
+		// 함께 만들어진 namespace 만 소유하므로, 같은 clone 호출에 넣지 않으면
+		// /proc 도 /sys 도 EPERM 이다 (실측 확인).
+		//
+		// 결과로 자식은 새 pid namespace 의 PID 1 이 된다. 좀비 수거와 시그널
+		// 처리 같은 PID 1 의 의무는 아직 구현되지 않았다 (Stage 5).
+		Cloneflags: syscall.CLONE_NEWUSER | syscall.CLONE_NEWNS |
+			syscall.CLONE_NEWPID | syscall.CLONE_NEWNET,
 		UidMappings: []syscall.SysProcIDMap{idmap.Default.SysProcIDMap()},
 		GidMappings: []syscall.SysProcIDMap{idmap.Default.SysProcIDMap()},
 
@@ -90,8 +106,19 @@ func cmdRun(args []string) error {
 		// capability 가 살아 있어서 setuid 가 허용된다.
 		Credential: &syscall.Credential{Uid: 0, Gid: 0},
 	}
+	child.Env = os.Environ()
 	if *quiet {
-		child.Env = append(os.Environ(), containerinit.EnvQuiet+"=1")
+		child.Env = append(child.Env, containerinit.EnvQuiet+"=1")
+	}
+	if *rootfs != "" {
+		abs, err := filepath.Abs(*rootfs)
+		if err != nil {
+			return fmt.Errorf("rootfs 경로 해석: %w", err)
+		}
+		if err := prepareRootfs(abs); err != nil {
+			return err
+		}
+		child.Env = append(child.Env, containerinit.EnvRootfs+"="+abs)
 	}
 
 	if err := child.Start(); err != nil {
@@ -121,6 +148,28 @@ func cmdRun(args []string) error {
 			os.Exit(ee.ExitCode())
 		}
 		return fmt.Errorf("자식 대기: %w", err)
+	}
+	return nil
+}
+
+// prepareRootfs 는 부모(호스트 root) 권한이 필요한 준비 작업을 한다.
+//
+// pivot_root 는 옛 루트를 옮겨둘 디렉터리를 rootfs 안에 요구하는데, 자식은
+// 컨테이너 root(호스트 100000)라서 호스트 root 소유인 rootfs 에 디렉터리를
+// 만들 수 없다. 그래서 부모가 미리 만들어둔다.
+//
+// 이 제약 자체가 Stage 3 의 idmapped mount 가 필요한 이유다.
+func prepareRootfs(rootfs string) error {
+	fi, err := os.Stat(rootfs)
+	if err != nil {
+		return fmt.Errorf("rootfs 확인: %w", err)
+	}
+	if !fi.IsDir() {
+		return fmt.Errorf("rootfs 가 디렉터리가 아님: %s", rootfs)
+	}
+	oldRoot := filepath.Join(rootfs, ".oldroot")
+	if err := os.MkdirAll(oldRoot, 0o700); err != nil {
+		return fmt.Errorf("pivot_root 용 %s 생성: %w", oldRoot, err)
 	}
 	return nil
 }

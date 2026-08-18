@@ -18,6 +18,8 @@ import (
 	"os/exec"
 	"strings"
 	"syscall"
+
+	"github.com/baro/gontainer/internal/mountns"
 )
 
 // Subcommand 는 gontainer 가 자기 자신을 컨테이너의 첫 프로세스로 re-exec 할 때
@@ -26,6 +28,10 @@ const Subcommand = "__init"
 
 // EnvQuiet 가 설정되면 관찰 로그를 출력하지 않는다.
 const EnvQuiet = "GONTAINER_QUIET"
+
+// EnvRootfs 는 컨테이너 루트로 쓸 디렉터리다. 비어 있으면 루트를 바꾸지 않는다.
+// argv 는 사용자가 실행할 명령이 차지하므로 환경변수로 넘긴다.
+const EnvRootfs = "GONTAINER_ROOTFS"
 
 // syncFD 는 부모가 ExtraFiles[0] 으로 넘겨준 동기화 파이프의 fd 다.
 // 0,1,2 가 stdin/stdout/stderr 이므로 첫 ExtraFiles 는 3 이 된다.
@@ -61,6 +67,11 @@ func Run(args []string) error {
 
 	trace("동기화 완료: uid=%d gid=%d caps=%s", os.Getuid(), os.Getgid(), effectiveCaps())
 
+	// 마운트 트리 구성. 여기부터는 새 mount namespace 안이다.
+	if err := setupMounts(trace); err != nil {
+		return err
+	}
+
 	path, err := exec.LookPath(args[0])
 	if err != nil {
 		return fmt.Errorf("%s 를 찾을 수 없음: %w", args[0], err)
@@ -84,4 +95,39 @@ func effectiveCaps() string {
 		}
 	}
 	return "<없음>"
+}
+
+// setupMounts 는 컨테이너의 마운트 트리를 구성한다.
+//
+// 순서가 전부다.
+//  1. 전파 차단 — 안 하면 이후 모든 마운트가 호스트로 샌다. pivot_root 의 전제조건.
+//  2. pivot_root — 루트 교체. 이 시점엔 아직 /.oldroot 로 호스트가 다 보인다.
+//  3. API 파일시스템 — /proc 이 호스트 것이면 격리가 무의미하다.
+//  4. old root 분리 — 여기서 격리가 완성된다.
+func setupMounts(trace func(string, ...any)) error {
+	if err := mountns.MakeRootPrivate(); err != nil {
+		return err
+	}
+	trace("마운트 전파 차단 (MS_REC|MS_PRIVATE)")
+
+	rootfs := os.Getenv(EnvRootfs)
+	if rootfs == "" {
+		trace("rootfs 미지정 — 루트를 바꾸지 않는다 (호스트 파일시스템 그대로)")
+		return nil
+	}
+
+	if err := mountns.PivotRoot(rootfs); err != nil {
+		return err
+	}
+	trace("pivot_root 완료: %s", rootfs)
+
+	if err := mountns.MountAPIFilesystems(trace); err != nil {
+		return fmt.Errorf("API 파일시스템 마운트: %w", err)
+	}
+
+	if err := mountns.DetachOldRoot(); err != nil {
+		return err
+	}
+	trace("old root 분리 완료 — 호스트 파일시스템이 더 이상 보이지 않는다")
+	return nil
 }
