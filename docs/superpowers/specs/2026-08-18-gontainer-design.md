@@ -323,9 +323,40 @@ NAT / forwarding 설정까지 직접 다루는 것이 학습 목표이며, Incus
 
 - 학습: 통합 계층, `cgroup.subtree_control`, no-internal-process 규칙,
   `memory.max` / `pids.max` / `cpu.max`, `CLONE_INTO_CGROUP`
-- 구현: `internal/cgroup`, `--memory` / `--pids` / `--cpu` 플래그
-- **검증**: `--memory 512M`로 실행 후 메모리 초과 유발 -> OOM kill 확인,
-  `memory.current` 관찰
+- 구현: `internal/cgroup`, `--memory` / `--pids` / `--cpu` / `--name` 플래그
+- **검증**: `--memory 32M`로 실행 후 메모리 초과 유발 -> OOM kill 확인,
+  `memory.peak` 관찰
+
+> **cgroup 레이아웃.** no-internal-process 규칙 때문에 두 단계로 나뉜다.
+>
+> ```
+> /sys/fs/cgroup/gontainer/          <- 컨트롤러 위임만. 프로세스 0개
+> /sys/fs/cgroup/gontainer/<name>/   <- 프로세스가 여기 들어간다
+> ```
+>
+> 호스트의 루트 cgroup은 `subtree_control`에 모든 컨트롤러가 이미 켜져 있어
+> 호스트 설정 변경 없이 `gontainer` 디렉터리를 만들 수 있었다.
+
+> **`memory.swap.max`도 함께 막아야 한다.** `memory.max`만 걸면 상한을 넘겨도
+> OOM이 나지 않고 스왑으로 샌다. 제한의 의미를 분명히 하려면 둘 다 필요하다.
+
+> **부모의 시그널 처리를 여기서 추가했다.** 부모가 SIGTERM으로 죽으면 `defer`가
+> 실행되지 않아 cgroup 디렉터리가 누수된다. 시그널을 가로채 자식에게 전달하고
+> 정상 종료 경로를 타게 했다.
+>
+> 그런데 전달만으로는 끝나지 않았다. 커널은 pid namespace의 init에
+> `SIGNAL_UNKILLABLE`을 걸어서, **핸들러를 등록하지 않은 시그널은 조상
+> namespace에서 보내도 무시한다** (`SIGKILL`만 예외). 컨테이너 PID 1에 시그널
+> 핸들러가 없는 현재 상태에서는 SIGTERM이 그대로 무시되어 부모가 60초를
+> 매달렸다. 유예 3초 후 `SIGKILL`로 승격하도록 했다.
+>
+> Stage 5에서 PID 1이 시그널을 제대로 다루게 되면 이 승격은 예외 경로가 된다.
+> 이것이 Stage 2에서 기록한 "PID 1인데 PID 1 노릇을 안 한다"는 부채의 첫 증상이다.
+
+> **`cgroup.kill`로 정리를 튼튼하게 했다.** 고아 프로세스가 남으면 `rmdir`이
+> `EBUSY`다. `cgroup.kill`에 `1`을 쓰면 하위까지 포함해 그 안의 모든 프로세스에
+> `SIGKILL`이 간다. pid를 하나씩 읽어 죽이는 것과 달리 읽는 사이에 fork된
+> 프로세스를 놓치지 않는다.
 
 ### Stage 5 — 나머지 namespace + PID 1 의무
 

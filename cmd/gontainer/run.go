@@ -6,14 +6,20 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"syscall"
+	"time"
 
+	"github.com/baro/gontainer/internal/cgroup"
 	"github.com/baro/gontainer/internal/containerinit"
 	"github.com/baro/gontainer/internal/idmap"
 	"github.com/baro/gontainer/internal/image"
 	"github.com/baro/gontainer/internal/mountns"
 )
+
+// shutdownGrace 는 SIGTERM 전달 후 SIGKILL 로 승격하기까지의 유예 시간이다.
+const shutdownGrace = 3 * time.Second
 
 // cmdRun 은 부모(호스트) 컨텍스트다.
 //
@@ -27,6 +33,10 @@ func cmdRun(args []string) error {
 	}
 	quiet := fs.Bool("quiet", false, "단계별 관찰 로그를 끈다")
 	rootfs := fs.String("rootfs", "", "컨테이너 루트로 쓸 디렉터리 (비우면 호스트 루트를 그대로 쓴다)")
+	name := fs.String("name", "", "컨테이너 이름 (cgroup 경로에 쓰인다. 비우면 자동 생성)")
+	memory := fs.String("memory", "", "메모리 상한 (예: 512M, 1G)")
+	pids := fs.String("pids", "", "프로세스 수 상한 (예: 100)")
+	cpuLimit := fs.String("cpu", "", "CPU 상한 (예: 50%, 1.5)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -44,6 +54,29 @@ func cmdRun(args []string) error {
 		if !*quiet {
 			fmt.Fprintf(os.Stderr, "[부모] "+format+"\n", a...)
 		}
+	}
+
+	// cgroup 은 clone 전에 준비되어야 한다. CLONE_INTO_CGROUP 이 자식을
+	// 만들면서 곧바로 그 안에 넣기 때문이다.
+	limits := cgroup.Limits{Memory: *memory, Pids: *pids, CPU: *cpuLimit}
+	cgName := *name
+	if cgName == "" {
+		cgName = fmt.Sprintf("run-%d", os.Getpid())
+	}
+	cg, err := cgroup.Create(cgName, limits)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if err := cg.Remove(); err != nil {
+			fmt.Fprintf(os.Stderr, "경고: %v\n", err)
+		}
+	}()
+	if limits.IsZero() {
+		trace("cgroup %s 생성 (제한 없음)", cg.Path)
+	} else {
+		trace("cgroup %s 생성 — memory=%q pids=%q cpu=%q",
+			cg.Path, *memory, *pids, *cpuLimit)
 	}
 
 	// 부모 -> 자식 동기화 파이프.
@@ -97,6 +130,13 @@ func cmdRun(args []string) error {
 		// 처리 같은 PID 1 의 의무는 아직 구현되지 않았다 (Stage 5).
 		Cloneflags: syscall.CLONE_NEWUSER | syscall.CLONE_NEWNS |
 			syscall.CLONE_NEWPID | syscall.CLONE_NEWNET,
+
+		// 자식을 만들면서 곧바로 이 cgroup 안에 넣는다 (clone3 의
+		// CLONE_INTO_CGROUP). 전통적인 방식은 프로세스를 만든 뒤 pid 를
+		// cgroup.procs 에 써서 옮기는 것인데, 그 사이에 자식이 제한 없이 도는
+		// 창이 생긴다. 여기서는 태어나는 순간부터 제한 안에 있다.
+		UseCgroupFD: true,
+		CgroupFD:    cg.FD(),
 		UidMappings: []syscall.SysProcIDMap{idmap.Default.SysProcIDMap()},
 		GidMappings: []syscall.SysProcIDMap{idmap.Default.SysProcIDMap()},
 
@@ -152,6 +192,47 @@ func cmdRun(args []string) error {
 	}
 	pid := child.Process.Pid
 	trace("자식 생성됨 (호스트 기준 pid=%d)", pid)
+
+	// 자식이 끝났음을 알리는 채널. 시그널 승격 타이머가 이걸 본다.
+	childDone := make(chan struct{})
+
+	// 부모가 SIGINT/SIGTERM 으로 죽으면 defer 가 실행되지 않아 cgroup 이 샌다.
+	// 시그널을 가로채 자식에게 전달하면, 자식이 죽으면서 Wait 이 반환되고
+	// 정상 종료 경로를 그대로 탄다.
+	//
+	// 이것은 부모(호스트 쪽 관리자) 의 시그널 처리다. 컨테이너 PID 1 의 시그널
+	// 처리는 별개의 문제이며 아직 구현되지 않았다 (Stage 5).
+	sigCh := make(chan os.Signal, 1)
+	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
+	defer signal.Stop(sigCh)
+	go func() {
+		for sig := range sigCh {
+			trace("시그널 %v 수신 — 컨테이너에 전달", sig)
+			_ = child.Process.Signal(sig)
+
+			// 전달만으로는 끝나지 않을 수 있다. 커널은 pid namespace 의 init 에
+			// SIGNAL_UNKILLABLE 을 걸어서, 핸들러를 등록하지 않은 시그널은
+			// 조상 namespace 에서 보내도 무시한다. SIGKILL 만 예외다.
+			//
+			// 지금 컨테이너의 PID 1 은 시그널 핸들러가 없으므로 SIGTERM 을
+			// 그냥 무시하고, 부모는 영원히 기다리게 된다. 유예 시간을 준 뒤
+			// SIGKILL 로 승격한다.
+			//
+			// Stage 5 에서 PID 1 이 제대로 시그널을 다루게 되면 이 승격은
+			// 예외 경로가 되고, 정상 경로는 위의 전달만으로 끝난다.
+			go func() {
+				timer := time.NewTimer(shutdownGrace)
+				defer timer.Stop()
+				select {
+				case <-childDone:
+				case <-timer.C:
+					trace("%v 안에 종료하지 않음 — SIGKILL 로 승격 "+
+						"(컨테이너 PID 1 에 시그널 핸들러가 없다. Stage 5 참고)", shutdownGrace)
+					_ = child.Process.Kill()
+				}
+			}()
+		}
+	}()
 	trace("user namespace 매핑 = %q (컨테이너 0..%d <-> 호스트 %d..%d)",
 		idmap.Default.String(), idmap.Default.Size-1,
 		idmap.Default.HostID, idmap.Default.HostID+idmap.Default.Size-1)
@@ -168,12 +249,61 @@ func cmdRun(args []string) error {
 	}
 	trace("진행 신호 전송, 자식의 exec 대기")
 
-	if err := child.Wait(); err != nil {
+	waitErr := child.Wait()
+	close(childDone)
+
+	// 종료 후 cgroup 통계를 읽는다. memory.events 는 프로세스가 죽은 뒤에도
+	// 남아 있어서 OOM 으로 죽었는지 사후에 확인할 수 있다.
+	if n := cg.OOMKills(); n > 0 {
+		trace("cgroup 통계: OOM kill %d 회 (메모리 상한 초과)", n)
+	}
+	if peak := cg.MemoryPeak(); peak > 0 {
+		trace("cgroup 통계: 최대 메모리 사용 %s", humanBytes(peak))
+	}
+
+	if waitErr != nil {
 		var ee *exec.ExitError
-		if errors.As(err, &ee) {
-			os.Exit(ee.ExitCode())
+		if errors.As(waitErr, &ee) {
+			code := exitCode(ee, trace)
+			// defer 로 등록한 cgroup 정리가 os.Exit 에서는 실행되지 않는다.
+			if err := cg.Remove(); err != nil {
+				fmt.Fprintf(os.Stderr, "경고: %v\n", err)
+			}
+			os.Exit(code)
 		}
-		return fmt.Errorf("자식 대기: %w", err)
+		return fmt.Errorf("자식 대기: %w", waitErr)
 	}
 	return nil
+}
+
+// exitCode 는 자식의 종료 상태를 셸 관례에 맞는 코드로 바꾼다.
+//
+// ExitError.ExitCode 는 시그널로 죽은 프로세스에 대해 -1 을 돌려준다.
+// 그대로 os.Exit 에 넘기면 255 가 되어 원인이 사라진다. 셸과 마찬가지로
+// 128+시그널번호로 보고하면 호출자가 SIGKILL(137) 인지 SIGTERM(143) 인지
+// 구분할 수 있다. OOM kill 은 SIGKILL 이므로 137 이 된다.
+func exitCode(ee *exec.ExitError, trace func(string, ...any)) int {
+	if code := ee.ExitCode(); code >= 0 {
+		return code
+	}
+	if ws, ok := ee.Sys().(syscall.WaitStatus); ok && ws.Signaled() {
+		sig := ws.Signal()
+		trace("컨테이너가 시그널 %d (%s) 로 종료됨", int(sig), sig)
+		return 128 + int(sig)
+	}
+	return 255
+}
+
+// humanBytes 는 바이트 수를 읽기 쉬운 형태로 바꾼다.
+func humanBytes(n int64) string {
+	const unit = 1024
+	if n < unit {
+		return fmt.Sprintf("%d B", n)
+	}
+	div, exp := int64(unit), 0
+	for v := n / unit; v >= unit; v /= unit {
+		div *= unit
+		exp++
+	}
+	return fmt.Sprintf("%.1f %ciB", float64(n)/float64(div), "KMGT"[exp])
 }
