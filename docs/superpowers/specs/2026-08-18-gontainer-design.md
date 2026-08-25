@@ -363,9 +363,69 @@ NAT / forwarding 설정까지 직접 다루는 것이 학습 목표이며, Incus
 - 학습: uts / ipc / cgroup namespace, 좀비 프로세스 수거,
   PID 1은 기본 시그널 동작이 없다는 점
   (pid namespace 생성 자체는 Stage 2에서 이미 이루어졌다)
-- 구현: `containerinit`에 `SIGCHLD` 수거 루프와 시그널 포워딩
-- **검증**: 컨테이너 `ps -e`에서 PID 1 확인 / 호스트에서 `nsenter`로 교차 확인 /
-  고아 프로세스를 만들어 좀비가 남지 않는지 확인
+- 구현: `containerinit`에 `wait4(-1)` 수거 루프와 시그널 전달
+- **검증**: 고아 프로세스를 만들어 좀비가 남지 않는지 확인 /
+  SIGTERM이 SIGKILL 승격 없이 처리되는지 확인
+
+> **PID 1의 의무는 namespace 기능이 아니다.** pid namespace는 `CLONE_NEWPID`
+> 한 줄로 격리가 완성된다 — 추가 코드가 필요 없다. Stage 5가 다루는 것은
+> 그 자리에 앉은 프로세스가 져야 할 **책임**이며, 성격이 다른 문제다.
+>
+> | | 만들면 격리 완성 | 만든 뒤 구성 필요 |
+> |---|---|---|
+> | | pid, ipc, uts | mnt (pivot_root), net (veth) |
+>
+> `exec`으로 사용자 명령을 PID 1로 만들면 이 의무를 지는지가 그 프로그램에
+> 달린다. `sh`는 좀비를 수거해주고 `sleep`은 하지 않는다 — 런타임이 보장해야
+> 할 성질이 우연에 맡겨진다.
+
+> **`--init` 플래그로 두 경로를 모두 둔다** (Docker 방식, 기본 off).
+>
+> systemd는 스스로 PID 1 노릇을 완벽히 하며, 오히려 감시자를 끼우면 자신이
+> PID 1이 아니게 되어 동작하지 않는다. 따라서 Stage 7은 `--init` 없이 `exec`
+> 경로를 쓴다. 두 경로를 다 만들어두면 좀비 재현과 해소를 나란히 비교할 수 있다.
+>
+> ```
+> --init 끔: containerinit ──exec──> 사용자 명령 (PID 1)
+> --init 켬: containerinit (PID 1) ──fork──> 사용자 명령 (PID 2)
+>              ├ wait4(-1) 수거 루프
+>              └ 시그널 전달
+> ```
+>
+> `os/exec` 대신 `syscall.ForkExec`을 쓴다. `os/exec`의 `Wait`은 특정 pid를
+> 기다리는데, `wait4(-1)` 수거 루프와 서로 자식을 가로채는 경합이 생긴다.
+>
+> **`SIGNAL_UNKILLABLE`과 `signal.Notify`의 관계는 직관과 다르다.** 커널은
+> pid namespace의 init에 대해 disposition이 `SIG_DFL`인 시그널을 버린다
+> (`SIGKILL`/`SIGSTOP` 제외). init이 명시적으로 원한 것이 아닌데 기본 동작으로
+> 죽어 namespace가 무너지는 것을 막기 위해서다.
+>
+> 그런데 **Go 런타임은 시작 시점에 이미 대부분의 시그널에 핸들러를 설치**하므로,
+> Go 프로그램은 PID 1이어도 이 보호를 받지 않는다. 실측으로 확인했다 —
+> `signal.Notify`를 전혀 부르지 않은 Go 프로그램을 PID 1로 두고 SIGTERM을
+> 보내면 죽고, 같은 조건의 `/bin/sleep`은 살아남는다.
+>
+> 따라서 `signal.Notify`가 바꾸는 것은 "시그널이 도착하느냐"가 아니라 "도착한
+> 뒤 어디로 가느냐"다. 없으면 런타임이 `SIG_DFL`로 되돌려 재전송해 종료하고,
+> 있으면 채널로 와서 우리가 처리한다.
+>
+> `SIGNAL_UNKILLABLE`이 실제로 문제가 되는 것은 `--init`을 끄는 경로다. 그때
+> PID 1은 사용자가 지정한 프로그램이고, `sleep` 같은 C 프로그램은 진짜로
+> `SIG_DFL`이라 SIGTERM이 버려진다. Stage 4의 SIGKILL 승격이 필요한 이유다.
+>
+> 실측: SIGTERM 응답이 4017ms(승격 대기) → 1015ms(즉시)로 줄었다.
+
+> **cgroup 위임은 chown이다.** cgroup namespace를 켜고 `/sys/fs/cgroup`에
+> cgroup2를 올리면 컨테이너가 자기 cgroup을 `/`로 본다. 다만 마운트만으로는
+> 읽기만 가능하다 — 디렉터리가 호스트 root 소유이기 때문이다. cgroupfs는
+> idmapped mount를 지원하지 않으므로 `chown`이 유일한 방법이며, 디렉터리와
+> `cgroup.procs` / `cgroup.subtree_control` / `cgroup.threads`만 넘긴다.
+> `memory.max` 같은 제한 파일을 넘기면 컨테이너가 자기 제한을 풀 수 있다.
+>
+> 위임의 결과로 **정리가 재귀적이어야 한다.** 컨테이너가 하위 cgroup을 만들 수
+> 있게 되었고, cgroup 디렉터리는 자식이 전부 사라진 뒤에야 `rmdir`된다.
+> `os.RemoveAll`은 쓸 수 없다 — 안의 제어 파일은 커널이 만든 것이라 지울 수
+> 없기 때문에 디렉터리만 후위 순회로 지워야 한다.
 
 ### Stage 6 — veth + bridge
 

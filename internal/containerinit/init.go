@@ -33,6 +33,13 @@ const EnvQuiet = "GONTAINER_QUIET"
 // argv 는 사용자가 실행할 명령이 차지하므로 환경변수로 넘긴다.
 const EnvRootfs = "GONTAINER_ROOTFS"
 
+// EnvHostname 은 컨테이너의 hostname 이다.
+const EnvHostname = "GONTAINER_HOSTNAME"
+
+// EnvInit 가 설정되면 이 프로세스가 PID 1 로 남아 사용자 명령을 감시한다.
+// 비어 있으면 사용자 명령으로 exec 하여 그것이 PID 1 이 된다.
+const EnvInit = "GONTAINER_INIT"
+
 // 부모가 ExtraFiles 로 넘겨준 fd 들. 0,1,2 가 stdin/stdout/stderr 이므로
 // ExtraFiles[i] 는 fd 3+i 가 된다. cmd/gontainer/run.go 의 슬라이스 순서와
 // 반드시 일치해야 하며, 어긋나도 컴파일러는 아무 경고를 주지 않는다.
@@ -71,6 +78,16 @@ func Run(args []string) error {
 
 	trace("동기화 완료: uid=%d gid=%d caps=%s", os.Getuid(), os.Getgid(), effectiveCaps())
 
+	// hostname 은 uts namespace 에 속한다. 설정하려면 그 namespace 를 소유한
+	// user namespace 에서 CAP_SYS_ADMIN 이 있어야 하는데, 우리가 만든
+	// namespace 이므로 갖고 있다.
+	if hn := os.Getenv(EnvHostname); hn != "" {
+		if err := syscall.Sethostname([]byte(hn)); err != nil {
+			return fmt.Errorf("sethostname(%q): %w", hn, err)
+		}
+		trace("hostname 설정: %s", hn)
+	}
+
 	// 마운트 트리 구성. 여기부터는 새 mount namespace 안이다.
 	if err := setupMounts(trace); err != nil {
 		return err
@@ -80,7 +97,21 @@ func Run(args []string) error {
 	if err != nil {
 		return fmt.Errorf("%s 를 찾을 수 없음: %w", args[0], err)
 	}
-	trace("exec %s", path)
+
+	// 여기서 두 갈래로 나뉜다.
+	//
+	//   --init 켬: 이 프로세스가 PID 1 로 남아 사용자 명령을 감시한다.
+	//              좀비 수거와 시그널 전달을 우리가 보장한다.
+	//   --init 끔: 사용자 명령으로 exec 하여 그것이 PID 1 이 된다.
+	//              PID 1 의 의무는 그 프로그램의 책임이 된다 (runc 의 기본 동작).
+	//
+	// systemd 처럼 스스로 PID 1 노릇을 완벽히 하는 프로그램은 후자가 맞다.
+	// 오히려 감시자를 끼우면 systemd 가 PID 1 이 아니게 되어 동작하지 않는다.
+	if os.Getenv(EnvInit) != "" {
+		return Supervise(path, args, trace)
+	}
+
+	trace("exec %s (이 명령이 PID 1 이 된다)", path)
 
 	// syscall.Exec 은 현재 프로세스를 대상 프로그램으로 교체한다.
 	// 성공하면 이 아래로 돌아오지 않는다.
@@ -140,6 +171,13 @@ func setupMounts(trace func(string, ...any)) error {
 
 	if err := mountns.MountAPIFilesystems(trace); err != nil {
 		return fmt.Errorf("API 파일시스템 마운트: %w", err)
+	}
+
+	// cgroup namespace 안에서 cgroup2 를 올린다. CLONE_NEWCGROUP 덕분에
+	// 컨테이너는 자기 cgroup 을 / 로 보게 되며, 호스트 경로가 노출되지 않는다.
+	// 부모가 이 cgroup 을 컨테이너 uid 로 chown 해두었으므로 쓰기도 가능하다.
+	if err := mountns.MountCgroup(trace); err != nil {
+		return err
 	}
 
 	if err := mountns.DetachOldRoot(); err != nil {

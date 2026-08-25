@@ -37,6 +37,10 @@ func cmdRun(args []string) error {
 	memory := fs.String("memory", "", "메모리 상한 (예: 512M, 1G)")
 	pids := fs.String("pids", "", "프로세스 수 상한 (예: 100)")
 	cpuLimit := fs.String("cpu", "", "CPU 상한 (예: 50%, 1.5)")
+	hostname := fs.String("hostname", "", "컨테이너 hostname (비우면 컨테이너 이름을 쓴다)")
+	useInit := fs.Bool("init", false,
+		"컨테이너의 PID 1 을 gontainer 가 맡는다. 좀비를 수거하고 시그널을 전달한다.\n"+
+			"\t끄면 지정한 명령이 그대로 PID 1 이 되며, PID 1 의 의무는 그 프로그램 책임이 된다.")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -78,6 +82,17 @@ func cmdRun(args []string) error {
 		trace("cgroup %s 생성 — memory=%q pids=%q cpu=%q",
 			cg.Path, *memory, *pids, *cpuLimit)
 	}
+
+	// cgroup 을 컨테이너에게 위임한다. 마운트만 해서는 읽기만 가능하다 —
+	// cgroup 디렉터리가 호스트 root 소유이기 때문이다. Stage 7 의 systemd 는
+	// 서비스마다 하위 cgroup 을 만들어야 해서 쓰기 권한이 필수다.
+	//
+	// Stage 3 의 파일 소유권 문제와 같은 상황이지만 여기서는 idmapped mount 를
+	// 쓸 수 없다. cgroupfs 는 idmapped mount 를 지원하지 않으므로 chown 한다.
+	if err := cg.Delegate(int(idmap.Default.HostID), int(idmap.Default.HostID)); err != nil {
+		return err
+	}
+	trace("cgroup 을 uid %d 에게 위임", idmap.Default.HostID)
 
 	// 부모 -> 자식 동기화 파이프.
 	//
@@ -128,8 +143,14 @@ func cmdRun(args []string) error {
 		//
 		// 결과로 자식은 새 pid namespace 의 PID 1 이 된다. 좀비 수거와 시그널
 		// 처리 같은 PID 1 의 의무는 아직 구현되지 않았다 (Stage 5).
+		// uts  : hostname
+		// ipc  : System V IPC, POSIX 메시지 큐
+		// cgroup: 컨테이너가 자기 cgroup 을 / 로 보게 한다. 켜지 않으면
+		//         /proc/self/cgroup 에 호스트 경로가 그대로 노출된다.
 		Cloneflags: syscall.CLONE_NEWUSER | syscall.CLONE_NEWNS |
-			syscall.CLONE_NEWPID | syscall.CLONE_NEWNET,
+			syscall.CLONE_NEWPID | syscall.CLONE_NEWNET |
+			syscall.CLONE_NEWUTS | syscall.CLONE_NEWIPC |
+			syscall.CLONE_NEWCGROUP,
 
 		// 자식을 만들면서 곧바로 이 cgroup 안에 넣는다 (clone3 의
 		// CLONE_INTO_CGROUP). 전통적인 방식은 프로세스를 만든 뒤 pid 를
@@ -153,6 +174,14 @@ func cmdRun(args []string) error {
 	child.Env = os.Environ()
 	if *quiet {
 		child.Env = append(child.Env, containerinit.EnvQuiet+"=1")
+	}
+	hn := *hostname
+	if hn == "" {
+		hn = cgName
+	}
+	child.Env = append(child.Env, containerinit.EnvHostname+"="+hn)
+	if *useInit {
+		child.Env = append(child.Env, containerinit.EnvInit+"=1")
 	}
 	if *rootfs != "" {
 		abs, err := filepath.Abs(*rootfs)

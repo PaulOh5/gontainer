@@ -126,7 +126,53 @@ func (g *Group) Remove() error {
 			return nil
 		}
 	}
-	return fmt.Errorf("cgroup 정리(%s): %w", g.Path, err)
+
+	// 아직 남아 있다면 컨테이너가 만든 하위 cgroup 때문이다. cgroup 을 위임하면
+	// 컨테이너가 자기 아래에 계층을 만들 수 있고, 부모는 자식이 전부 사라진
+	// 뒤에야 지워진다. Stage 7 의 systemd 는 서비스마다 하위 cgroup 을 만들므로
+	// 이 경로가 정상 경로가 된다.
+	if rmErr := removeCgroupTree(g.Path); rmErr != nil {
+		return fmt.Errorf("cgroup 정리(%s): %w", g.Path, rmErr)
+	}
+	return nil
+}
+
+// removeCgroupTree 는 cgroup 계층을 깊은 곳부터 지운다. cgroupfs 전용이다.
+//
+// cgroupfs 는 일반 파일시스템처럼 다룰 수 없다.
+//
+//   - 제어 파일(memory.max 등)은 커널이 노출한 인터페이스이지 디스크상의
+//     파일이 아니다. unlink 가 EPERM 이며, 지운다는 개념 자체가 없다.
+//   - cgroup 디렉터리의 rmdir 은 "안이 비어 있을 때" 가 아니라 "자식 cgroup 이
+//     없고 프로세스가 없을 때" 성공한다. 제어 파일 48개가 들어 있어도 상관없다.
+//   - rmdir 이 성공하면 그 cgroup 이 커널에서 사라지고, 제어 파일은 그것을
+//     보여주던 창구였을 뿐이므로 함께 없어진다.
+//
+// 따라서 os.RemoveAll 을 쓸 수 없다. 파일부터 지우려 들다가 EPERM 으로 막혀
+// 디렉터리 제거까지 가지도 못한다. 디렉터리만 골라 후위 순회해야 한다.
+func removeCgroupTree(path string) error {
+	entries, err := os.ReadDir(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	for _, e := range entries {
+		if !e.IsDir() {
+			// 커널이 만든 제어 파일. unlink 가 EPERM 이고, 이 디렉터리를
+			// rmdir 하면 함께 사라지므로 지울 필요도 없다.
+			continue
+		}
+		// cgroupfs 의 서브디렉터리는 예외 없이 하위 cgroup 이다.
+		if err := removeCgroupTree(filepath.Join(path, e.Name())); err != nil {
+			return err
+		}
+	}
+	if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	return nil
 }
 
 // OOMKills 는 이 cgroup 에서 커널이 OOM 으로 죽인 프로세스 수를 돌려준다.
@@ -248,4 +294,37 @@ func slicesContains(s []string, v string) bool {
 		}
 	}
 	return false
+}
+
+// delegatedFiles 는 cgroup 을 위임할 때 소유권을 넘겨야 하는 파일들이다.
+//
+// 커널 문서(Documentation/admin-guide/cgroup-v2.rst) 가 규정한 목록이다.
+// 디렉터리와 이 파일들만 넘긴다. memory.max 같은 제한 파일은 넘기지 않는다 —
+// 넘기면 컨테이너가 자기 제한을 마음대로 풀 수 있다.
+var delegatedFiles = []string{
+	"cgroup.procs",           // 프로세스를 하위 cgroup 으로 옮기기 위해
+	"cgroup.subtree_control", // 하위에 컨트롤러를 위임하기 위해
+	"cgroup.threads",         // 스레드 단위 제어
+}
+
+// Delegate 는 cgroup 을 컨테이너에게 위임한다.
+//
+// 디렉터리 소유권을 넘겨야 컨테이너가 하위 cgroup 을 만들 수 있고, 위 파일들의
+// 소유권을 넘겨야 프로세스를 옮기고 컨트롤러를 위임할 수 있다.
+//
+// cgroupfs 는 idmapped mount 를 지원하지 않아 chown 이 유일한 방법이다.
+func (g *Group) Delegate(uid, gid int) error {
+	if err := os.Chown(g.Path, uid, gid); err != nil {
+		return fmt.Errorf("cgroup 위임(%s): %w", g.Path, err)
+	}
+	for _, f := range delegatedFiles {
+		p := filepath.Join(g.Path, f)
+		if err := os.Chown(p, uid, gid); err != nil {
+			if os.IsNotExist(err) {
+				continue // 커널 버전에 따라 없을 수 있다
+			}
+			return fmt.Errorf("cgroup 위임(%s): %w", p, err)
+		}
+	}
+	return nil
 }

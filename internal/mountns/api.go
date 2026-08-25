@@ -59,3 +59,26 @@ func MountAPIFilesystems(trace func(string, ...any)) error {
 	}
 	return errors.Join(failures...)
 }
+
+// MountCgroup 은 컨테이너 안에 cgroup v2 계층을 올린다.
+//
+// /sys 는 읽기 전용으로 올렸지만 그 아래에 다른 파일시스템을 마운트하는 것은
+// 막히지 않는다. 읽기 전용은 그 파일시스템의 내용에 대한 것이지 마운트 트리
+// 조작에 대한 제약이 아니다.
+//
+// CLONE_NEWCGROUP 과 짝을 이룬다. cgroup namespace 없이 이것만 마운트하면
+// 컨테이너가 호스트의 cgroup 트리 전체를 보게 되고, /proc/self/cgroup 에도
+// /gontainer/<name> 같은 호스트 경로가 그대로 노출된다.
+func MountCgroup(trace func(string, ...any)) error {
+	const target = "/sys/fs/cgroup"
+	if _, err := os.Stat(target); err != nil {
+		trace("%s 없음 — cgroup 마운트 건너뜀", target)
+		return nil
+	}
+	flags := uintptr(syscall.MS_NOSUID | syscall.MS_NODEV | syscall.MS_NOEXEC)
+	if err := syscall.Mount("cgroup2", target, "cgroup2", flags, ""); err != nil {
+		return fmt.Errorf("%s (cgroup2) 마운트: %w", target, err)
+	}
+	trace("%s (cgroup2) 마운트 완료", target)
+	return nil
+}
