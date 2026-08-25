@@ -6,7 +6,6 @@ package mountns
 
 import (
 	"fmt"
-	"os"
 	"path/filepath"
 	"syscall"
 )
@@ -90,8 +89,11 @@ func DetachOldRoot() error {
 	if err := syscall.Unmount(target, syscall.MNT_DETACH); err != nil {
 		return fmt.Errorf("umount2(%s, MNT_DETACH): %w", target, err)
 	}
-	// 빈 디렉터리만 남는다. 지울 수 있으면 지우되, rootfs 소유권 때문에 실패할
-	// 수 있으므로 치명적으로 다루지 않는다 (Stage 3 에서 해결된다).
-	_ = os.Remove(target)
+	// 빈 디렉터리는 그대로 둔다.
+	//
+	// Stage 3 이전에는 rootfs 소유권 때문에 rmdir 이 어차피 실패했다. idmapped
+	// mount 로 쓰기가 가능해지자 이 삭제가 실제로 성공하기 시작했고, 그 결과
+	// 같은 이미지를 쓰는 다른 컨테이너의 pivot_root 가 ENOENT 로 깨졌다.
+	// put_old 디렉터리는 이미지 레이아웃의 일부이며 image.Prepare 가 관리한다.
 	return nil
 }

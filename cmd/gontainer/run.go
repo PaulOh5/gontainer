@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"sync"
 	"syscall"
 	"time"
 
@@ -16,6 +17,7 @@ import (
 	"github.com/baro/gontainer/internal/idmap"
 	"github.com/baro/gontainer/internal/image"
 	"github.com/baro/gontainer/internal/mountns"
+	"github.com/baro/gontainer/internal/network"
 )
 
 // shutdownGrace 는 SIGTERM 전달 후 SIGKILL 로 승격하기까지의 유예 시간이다.
@@ -38,6 +40,7 @@ func cmdRun(args []string) error {
 	pids := fs.String("pids", "", "프로세스 수 상한 (예: 100)")
 	cpuLimit := fs.String("cpu", "", "CPU 상한 (예: 50%, 1.5)")
 	hostname := fs.String("hostname", "", "컨테이너 hostname (비우면 컨테이너 이름을 쓴다)")
+	noNet := fs.Bool("no-net", false, "네트워크를 붙이지 않는다 (격리된 빈 netns)")
 	useInit := fs.Bool("init", false,
 		"컨테이너의 PID 1 을 gontainer 가 맡는다. 좀비를 수거하고 시그널을 전달한다.\n"+
 			"\t끄면 지정한 명령이 그대로 PID 1 이 되며, PID 1 의 의무는 그 프로그램 책임이 된다.")
@@ -71,11 +74,26 @@ func cmdRun(args []string) error {
 	if err != nil {
 		return err
 	}
-	defer func() {
-		if err := cg.Remove(); err != nil {
-			fmt.Fprintf(os.Stderr, "경고: %v\n", err)
-		}
-	}()
+	// 정리를 한 곳에 모은다.
+	//
+	// os.Exit 은 defer 를 실행하지 않는다. 자식의 종료 코드를 그대로 물려주려면
+	// os.Exit 을 써야 하므로, 정리를 defer 에만 맡기면 그 경로에서 자원이 샌다.
+	// Stage 4 에서 cgroup 하나만 놓고 개별 대응했다가 Stage 6 에서 네트워크가
+	// 추가되며 같은 함정에 다시 빠졌다. 등록해두고 두 경로 모두에서 부르되,
+	// sync.Once 로 중복 실행을 막는다.
+	var cleanupOnce sync.Once
+	cleanups := []func() error{cg.Remove}
+	cleanup := func() {
+		cleanupOnce.Do(func() {
+			// 등록의 역순으로 해제한다.
+			for i := len(cleanups) - 1; i >= 0; i-- {
+				if err := cleanups[i](); err != nil {
+					fmt.Fprintf(os.Stderr, "경고: %v\n", err)
+				}
+			}
+		})
+	}
+	defer cleanup()
 	if limits.IsZero() {
 		trace("cgroup %s 생성 (제한 없음)", cg.Path)
 	} else {
@@ -93,6 +111,29 @@ func cmdRun(args []string) error {
 		return err
 	}
 	trace("cgroup 을 uid %d 에게 위임", idmap.Default.HostID)
+
+	// 네트워크 준비. veth 쌍을 만들어 한쪽을 브리지에 붙여둔다.
+	// 나머지 한쪽을 컨테이너 netns 로 옮기는 것은 자식이 생긴 뒤에야 가능하다.
+	var netCfg *network.Config
+	var resolvConf string
+	if !*noNet {
+		netCfg, err = network.Setup(cgName)
+		if err != nil {
+			return err
+		}
+		cleanups = append(cleanups, func() error { return network.Teardown(netCfg) })
+		trace("네트워크 준비 — %s (브리지 %s, veth %s)",
+			netCfg.CIDR(), network.BridgeName, netCfg.HostVeth)
+
+		// DNS. 이미지 안의 /etc/resolv.conf 를 고치지 않고 컨테이너별 파일을
+		// 만들어 자식이 bind mount 로 덮어씌운다.
+		rc, err := network.WriteResolvConf(filepath.Join("/var/lib/gontainer", cgName), trace)
+		if err != nil {
+			return err
+		}
+		resolvConf = rc
+		trace("resolv.conf 생성 — %s", rc)
+	}
 
 	// 부모 -> 자식 동기화 파이프.
 	//
@@ -183,6 +224,9 @@ func cmdRun(args []string) error {
 	if *useInit {
 		child.Env = append(child.Env, containerinit.EnvInit+"=1")
 	}
+	if resolvConf != "" {
+		child.Env = append(child.Env, containerinit.EnvResolvConf+"="+resolvConf)
+	}
 	if *rootfs != "" {
 		abs, err := filepath.Abs(*rootfs)
 		if err != nil {
@@ -266,9 +310,22 @@ func cmdRun(args []string) error {
 		idmap.Default.String(), idmap.Default.Size-1,
 		idmap.Default.HostID, idmap.Default.HostID+idmap.Default.Size-1)
 
-	// 자식은 지금 동기화 파이프에서 대기 중이다. 매핑은 이미 Go 런타임이
-	// 처리했으므로, 이 구간은 이후 단계에서 veth 이동 같은 부모 쪽 준비 작업이
-	// 들어갈 자리다.
+	// 자식은 지금 동기화 파이프에서 대기 중이다. 매핑은 Go 런타임이 이미
+	// 처리했고, 이 구간이 부모만 할 수 있는 준비 작업의 자리다.
+	//
+	// veth 를 netns 로 옮기는 일이 여기 있어야 하는 이유: 옮기려면 대상
+	// namespace 를 가리킬 pid 가 필요하므로 자식이 존재해야 하고, 자식이
+	// 네트워크를 쓰기 전에는 끝나 있어야 한다. 동기화 파이프가 그 사이를
+	// 벌려준다.
+	if netCfg != nil {
+		if err := network.Attach(netCfg, pid); err != nil {
+			_ = child.Process.Kill()
+			_, _ = child.Process.Wait()
+			return err
+		}
+		trace("veth 를 netns 로 이동하고 설정 완료 — %s, 기본 경로 %s",
+			netCfg.CIDR(), network.GatewayIP)
+	}
 
 	// 자식 재개.
 	if _, err := syncW.Write([]byte{1}); err != nil {
@@ -294,10 +351,7 @@ func cmdRun(args []string) error {
 		var ee *exec.ExitError
 		if errors.As(waitErr, &ee) {
 			code := exitCode(ee, trace)
-			// defer 로 등록한 cgroup 정리가 os.Exit 에서는 실행되지 않는다.
-			if err := cg.Remove(); err != nil {
-				fmt.Fprintf(os.Stderr, "경고: %v\n", err)
-			}
+			cleanup() // os.Exit 은 defer 를 실행하지 않는다
 			os.Exit(code)
 		}
 		return fmt.Errorf("자식 대기: %w", waitErr)

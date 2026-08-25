@@ -189,8 +189,16 @@ rootfs tarball의 파일은 uid 0 소유로 전개된다. 컨테이너의 uid 0�
 > **알려진 공백: 이미지 공유와 동시 쓰기.** idmapped mount는 하나의 이미지를 여러
 > 컨테이너가 공유할 수 있게 하지만, 지금 설계 그대로면 두 컨테이너가 같은 파일에
 > 쓰면 서로를 덮어쓴다. 실제 런타임은 overlayfs나 컨테이너별 사본으로 해결한다.
-> 컨테이너를 하나만 돌리는 동안에는 드러나지 않으며, 여러 개를 다루는 Stage 8에서
-> 정면으로 마주치게 된다.
+>
+> **Stage 6에서 이 공백이 예상보다 일찍, 다른 경로로 터졌다.** `DetachOldRoot`가
+> 옛 루트를 분리한 뒤 빈 `.oldroot` 디렉터리를 `rmdir`했는데, Stage 3 이전에는
+> 권한이 없어 늘 실패하던 그 호출이 idmapped mount 이후 **성공하기 시작했다**.
+> 그 결과 컨테이너 하나가 공유 이미지에서 `.oldroot`를 지워버려, 동시에 실행 중인
+> 다른 컨테이너의 `pivot_root`가 `ENOENT`로 깨졌다.
+>
+> 교훈은 "권한이 없어 실패하던 코드"가 권한이 생기는 순간 조용히 활성화된다는
+> 것이다. `.oldroot`는 이미지 레이아웃의 일부로 `image.Prepare`가 관리하며,
+> 컨테이너는 건드리지 않는다.
 
 ### 3.4 /dev 구성 — 이미지의 노드를 그대로 사용
 
@@ -213,7 +221,11 @@ rootfs tarball의 파일은 uid 0 소유로 전개된다. 컨테이너의 uid 0�
 NAT / forwarding 설정까지 직접 다루는 것이 학습 목표이며, Incus와 자원이 섞이지 않아
 정리가 깔끔하다.
 
-- 대역: `10.100.0.0/24`, 게이트웨이 `10.100.0.1`
+- 대역: `10.123.0.0/24`, 게이트웨이 `10.123.0.1`
+
+> **Stage 6에서 정정됨.** 최초 설계의 `10.100.0.0/24`는 이 호스트에서
+> WireGuard 인터페이스(`flex-wg-node0`)가 이미 쓰고 있었다. 대역 충돌은
+> 조용히 라우팅을 망가뜨리므로 하드코딩 전에 반드시 확인해야 한다.
 - 주소 할당: 정적 (DHCP 서버는 범위 밖)
 - 구현은 2단계: **(a)** `os/exec`로 `ip` 명령을 호출해 먼저 동작시키고,
   **(b)** `github.com/vishvananda/netlink`로 교체하며 차이를 확인한다.
@@ -435,6 +447,34 @@ NAT / forwarding 설정까지 직접 다루는 것이 학습 목표이며, Incus
 - 구현: `internal/network` — (a) `ip` 명령 호출 -> (b) netlink 라이브러리로 교체
 - **검증**: 컨테이너에서 `ping -c1 8.8.8.8` / 호스트 <-> 컨테이너 양방향 통신 /
   `gontbr0`에 veth가 붙었는지 확인
+
+> **veth의 컨테이너 쪽 끝은 임시 이름으로 만들어야 한다.** veth는 생성 시점에
+> **양쪽 끝이 모두 호스트 netns에 존재한다**. 최종 이름인 `eth0`을 바로 쓰면
+> 호스트의 물리 `eth0`과 충돌해 `EEXIST`다. 임시 이름(`gvc-<n>`)으로 만들어
+> netns로 옮긴 뒤 `eth0`으로 바꾼다.
+
+> **`ip` 명령 → netlink 교체의 차이.**
+>
+> | | `ip` 명령 | netlink |
+> |---|---|---|
+> | 오류 | 문자열 파싱 (`RTNETLINK answers: File exists`) | errno 직접 |
+> | 다른 netns 설정 | `nsenter`로 프로세스 추가 생성 | `NewHandleAt`으로 핸들만 생성 |
+> | 프로세스 | 호출마다 fork+exec | 없음 |
+>
+> `netlink.NewHandleAt`은 **호출 스레드의 namespace를 바꾸지 않는다.** 스레드를
+> 고정(`LockOSThread`)하거나 되돌릴 필요가 없어 Go 런타임과 충돌하지 않는다.
+>
+> NAT는 netfilter 소관이라 netlink로 다룰 수 없다. `iptables` 호출 두 곳이 남는다.
+
+> **DNS는 이미지를 고치지 않고 bind mount로 덮어씌운다.** 이미지는 여러
+> 컨테이너가 공유하므로 `/etc/resolv.conf`에 직접 쓰면 서로를 덮어쓴다.
+> 컨테이너별 파일을 만들어 `pivot_root` **이전에** `<rootfs>/etc/resolv.conf`로
+> bind mount한다 — 루트를 바꾼 뒤에는 소스가 있는 호스트 경로에 닿을 수 없다.
+>
+> 호스트의 `/etc/resolv.conf`를 그대로 복사하면 안 된다. systemd-resolved를 쓰는
+> 호스트에서 그것은 `127.0.0.53`(로컬 스텁)을 가리키는데, 컨테이너는 자기
+> network namespace 안에 있어 호스트의 루프백에 닿을 수 없다. 실제 업스트림은
+> `/run/systemd/resolve/resolv.conf`에 있다.
 
 ### Stage 7 — systemd PID 1
 

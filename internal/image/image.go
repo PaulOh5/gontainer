@@ -32,5 +32,43 @@ func Prepare(rootfs string) error {
 	if err := os.MkdirAll(filepath.Join(rootfs, OldRootDir), 0o700); err != nil {
 		return fmt.Errorf("pivot_root 용 %s 생성: %w", OldRootDir, err)
 	}
+
+	return ensureMountPoints(rootfs)
+}
+
+// bindTargets 는 컨테이너별 파일을 덮어씌울 자리다.
+//
+// bind mount 는 대상이 실재해야 한다. 그런데 Ubuntu cloud image 의
+// /etc/resolv.conf 는 ../run/systemd/resolve/stub-resolv.conf 를 가리키는
+// 심볼릭 링크이고 그 대상이 이미지 안에 없다. 끊어진 링크 위에는 마운트할 수
+// 없으므로 일반 파일로 바꿔둔다.
+//
+// 이미지를 고치는 일이므로 컨테이너 실행 시점이 아니라 이미지 준비 단계에서
+// 한 번만 한다. 여러 컨테이너가 같은 이미지를 공유하는데 실행할 때마다 고치면
+// 서로를 덮어쓴다.
+var bindTargets = []string{"etc/resolv.conf"}
+
+func ensureMountPoints(rootfs string) error {
+	for _, rel := range bindTargets {
+		p := filepath.Join(rootfs, rel)
+
+		if fi, err := os.Lstat(p); err == nil && fi.Mode()&os.ModeSymlink != 0 {
+			if _, err := os.Stat(p); err != nil {
+				if err := os.Remove(p); err != nil {
+					return fmt.Errorf("끊어진 링크 %s 제거: %w", p, err)
+				}
+			}
+		}
+		if _, err := os.Stat(p); os.IsNotExist(err) {
+			if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+				return fmt.Errorf("%s 의 상위 디렉터리: %w", p, err)
+			}
+			f, err := os.OpenFile(p, os.O_CREATE|os.O_WRONLY, 0o644)
+			if err != nil {
+				return fmt.Errorf("마운트 지점 %s 생성: %w", p, err)
+			}
+			f.Close()
+		}
+	}
 	return nil
 }

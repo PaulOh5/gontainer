@@ -82,3 +82,24 @@ func MountCgroup(trace func(string, ...any)) error {
 	trace("%s (cgroup2) 마운트 완료", target)
 	return nil
 }
+
+// BindFile 은 파일 하나를 target 위에 bind mount 한다.
+//
+// 이미지 안의 파일을 고치는 대신 덮어씌우는 방식이다. 이미지는 여러 컨테이너가
+// 공유하므로 직접 쓰면 서로를 덮어쓴다. bind mount 는 이 컨테이너의 mount
+// namespace 안에서만 보이므로 이미지가 그대로 남는다.
+//
+// pivot_root 보다 먼저 호출해야 한다. 루트를 바꾼 뒤에는 source 가 가리키는
+// 호스트 경로에 닿을 수 없기 때문이다. 따라서 target 은 rootfs 를 앞에 붙인
+// 경로여야 한다.
+//
+// 마운트 지점이 실재해야 하는데, 그 보장은 image.Prepare 가 한다. bind mount 는
+// 대상이 없으면 ENOENT 이고, Ubuntu 이미지의 /etc/resolv.conf 는 대상이 없는
+// 심볼릭 링크로 들어 있다.
+func BindFile(source, target string, trace func(string, ...any)) error {
+	if err := syscall.Mount(source, target, "", syscall.MS_BIND, ""); err != nil {
+		return fmt.Errorf("bind mount %s -> %s: %w", source, target, err)
+	}
+	trace("%s 를 %s 로 bind mount", source, target)
+	return nil
+}

@@ -16,6 +16,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"syscall"
 
@@ -39,6 +40,10 @@ const EnvHostname = "GONTAINER_HOSTNAME"
 // EnvInit 가 설정되면 이 프로세스가 PID 1 로 남아 사용자 명령을 감시한다.
 // 비어 있으면 사용자 명령으로 exec 하여 그것이 PID 1 이 된다.
 const EnvInit = "GONTAINER_INIT"
+
+// EnvResolvConf 는 컨테이너의 /etc/resolv.conf 로 bind mount 할 파일이다.
+// 이미지 안의 파일을 고치지 않는 이유는 이미지가 공유 자원이기 때문이다.
+const EnvResolvConf = "GONTAINER_RESOLV_CONF"
 
 // 부모가 ExtraFiles 로 넘겨준 fd 들. 0,1,2 가 stdin/stdout/stderr 이므로
 // ExtraFiles[i] 는 fd 3+i 가 된다. cmd/gontainer/run.go 의 슬라이스 순서와
@@ -162,6 +167,14 @@ func setupMounts(trace func(string, ...any)) error {
 		f.Close()
 		idmapped = true
 		trace("idmapped mount 부착 완료 — 이미지 소유권이 컨테이너 기준으로 변환된다")
+	}
+
+	// 컨테이너별 파일을 덮어씌운다. pivot_root 보다 먼저여야 한다 — 루트를
+	// 바꾸고 나면 소스가 있는 호스트 경로에 닿을 수 없다.
+	if rc := os.Getenv(EnvResolvConf); rc != "" {
+		if err := mountns.BindFile(rc, filepath.Join(rootfs, "etc/resolv.conf"), trace); err != nil {
+			return err
+		}
 	}
 
 	if err := mountns.PivotRoot(rootfs, idmapped); err != nil {
