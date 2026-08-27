@@ -11,7 +11,10 @@ cd "$(dirname "$0")/.."
 export PATH=$PATH:/usr/local/go/bin
 
 R=/var/lib/gontainer/images/ubuntu-24.04/rootfs
-G="sudo ./gontainer run --quiet --rootfs $R --"
+# Stage 9 에서 overlay 가 기본이 되었다. 이 스크립트가 확인하는 것은 이미지에
+# 직접 마운트하는 경로이므로 --no-overlay 로 고정한다. overlay 쪽은
+# verify-stage9.sh 가 본다.
+G="sudo ./gontainer run --quiet --no-overlay --rootfs $R --"
 fail=0
 check() { if eval "$2" >/dev/null 2>&1; then echo "  ok    $1"; else echo "  FAIL  $1"; fail=1; fi; }
 

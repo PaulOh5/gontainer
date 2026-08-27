@@ -45,9 +45,10 @@ func MakeRootPrivate() error {
 // 통째로 떼어내므로 참조할 대상 자체가 사라진다.
 //
 // 호출 전에 MakeRootPrivate 가 끝나 있어야 한다.
-// PivotRoot 의 alreadyMounted 는 rootfs 가 이미 마운트 포인트인지를 뜻한다.
-// idmapped mount 를 move_mount 로 걸었다면 true 다.
-func PivotRoot(rootfs string, alreadyMounted bool) error {
+//
+// mountedHere 는 "rootfs 가 이 mount namespace 안에서 만들어진 마운트인가" 다.
+// 단순히 마운트 포인트인지를 묻는 것이 아니다 — 아래 self-bind 주석 참고.
+func PivotRoot(rootfs string, mountedHere bool) error {
 	rootfs, err := filepath.Abs(rootfs)
 	if err != nil {
 		return fmt.Errorf("rootfs 경로 해석: %w", err)
@@ -55,8 +56,20 @@ func PivotRoot(rootfs string, alreadyMounted bool) error {
 
 	// pivot_root 는 새 루트가 "마운트 포인트"일 것을 요구한다. 일반 디렉터리면
 	// EINVAL 이다. rootfs 를 자기 자신에 bind mount 해서 마운트 포인트로 만든다.
-	// idmapped mount 를 이미 걸어둔 경우에는 그것이 곧 마운트 포인트라 불필요하다.
-	if !alreadyMounted {
+	//
+	// 그런데 조건이 하나 더 있고, 그것이 더 까다롭다. user namespace 와 함께
+	// 만들어진 mount namespace 는 부모에게서 물려받은 마운트를 전부 잠근다
+	// (MNT_LOCKED). 잠긴 마운트에는 pivot_root 가 EINVAL 이다 — 안에 감춰진
+	// 마운트를 드러내는 통로가 되기 때문이다.
+	//
+	// 그래서 "이미 마운트 포인트인가" 가 아니라 "이 namespace 안에서 만들어진
+	// 마운트인가" 를 따져야 한다. overlay 의 merged 는 부모가 호스트에서 만든
+	// 것이라 마운트 포인트이면서도 잠겨 있으므로 self-bind 가 필요하다. 반대로
+	// move_mount 로 여기서 건 idmapped mount 는 이 namespace 소속이라 필요 없다.
+	//
+	// self-bind 가 답이 되는 이유는 그 결과가 이 namespace 에서 새로 만들어진,
+	// 잠기지 않은 마운트이기 때문이다.
+	if !mountedHere {
 		if err := syscall.Mount(rootfs, rootfs, "", syscall.MS_BIND|syscall.MS_REC, ""); err != nil {
 			return fmt.Errorf("rootfs self-bind (%s): %w", rootfs, err)
 		}

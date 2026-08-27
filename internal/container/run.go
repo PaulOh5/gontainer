@@ -19,6 +19,7 @@ import (
 	"github.com/baro/gontainer/internal/image"
 	"github.com/baro/gontainer/internal/mountns"
 	"github.com/baro/gontainer/internal/network"
+	"github.com/baro/gontainer/internal/overlay"
 	"github.com/baro/gontainer/internal/state"
 )
 
@@ -248,6 +249,8 @@ func Run(spec *Spec, onStarted func(*state.State) error) (*Result, error) {
 		child.Env = append(child.Env, containerinit.EnvResolvConf+"="+resolvConf)
 	}
 
+	// abs 는 이미지 경로다. 컨테이너가 실제로 루트로 쓰는 것은 그 위에 얹은
+	// overlay 의 merged 이며, 이미지 자체는 읽기 전용으로 공유된다.
 	abs, err := spec.AbsRootfs()
 	if err != nil {
 		return nil, fmt.Errorf("rootfs 경로 해석: %w", err)
@@ -256,7 +259,6 @@ func Run(spec *Spec, onStarted func(*state.State) error) (*Result, error) {
 		if err := image.Prepare(abs); err != nil {
 			return nil, err
 		}
-		child.Env = append(child.Env, containerinit.EnvRootfs+"="+abs)
 
 		// idmapped mount 는 부모만 만들 수 있다. rootfs 가 놓인 ext4 는 호스트
 		// root 가 initial user namespace 에서 마운트한 것이라, 자식(새 userns)
@@ -271,14 +273,30 @@ func Run(spec *Spec, onStarted func(*state.State) error) (*Result, error) {
 		defer holder.Close()
 		trace("idmap holder 생성, user namespace fd 확보")
 
-		mnt, err := mountns.NewIdmappedMount(abs, holder.NSFd())
-		if err != nil {
-			return nil, err
-		}
-		defer mnt.Close()
-		trace("idmapped mount 준비 완료 (아직 트리에 걸리지 않음)")
+		hostID := int(idmap.Default.HostID)
+		root := abs
 
-		passFD(mnt, containerinit.EnvRootfsFD)
+		if spec.NoOverlay {
+			// 이미지에 직접 마운트한다. 컨테이너의 쓰기가 이미지에 그대로
+			// 남으므로 같은 이미지를 쓰는 다른 컨테이너에 영향을 준다.
+			mnt, err := mountns.NewIdmappedMount(abs, holder.NSFd())
+			if err != nil {
+				return nil, err
+			}
+			defer mnt.Close()
+			trace("idmapped mount 준비 완료 (아직 트리에 걸리지 않음)")
+			passFD(mnt, containerinit.EnvRootfsFD)
+		} else {
+			ov := overlay.New(state.Dir(spec.Name), abs)
+			if err := ov.Mount(holder.NSFd(), hostID, hostID, trace); err != nil {
+				return nil, err
+			}
+			// 정리는 부모의 몫이다. 자식의 mount namespace 가 사라져도
+			// 호스트에 건 마운트는 남는다.
+			cleanups = append(cleanups, ov.Unmount)
+			root = ov.Merged
+		}
+		child.Env = append(child.Env, containerinit.EnvRootfs+"="+root)
 	}
 
 	// 콘솔용 pty. slave 를 자식에게 넘겨 /dev/console 로 연결하게 하고,

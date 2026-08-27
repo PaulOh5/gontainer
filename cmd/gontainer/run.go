@@ -71,6 +71,9 @@ func cmdRun(args []string) error {
 	pids := fs.String("pids", "", "프로세스 수 상한 (예: 100)")
 	cpuLimit := fs.String("cpu", "", "CPU 상한 (예: 50%, 1.5)")
 	hostname := fs.String("hostname", "", "컨테이너 hostname (비우면 컨테이너 이름)")
+	noOverlay := fs.Bool("no-overlay", false,
+		"overlay 없이 이미지에 직접 마운트한다. 컨테이너의 쓰기가 이미지에 그대로 남는다\n"+
+			"\t(Stage 8 까지의 동작. 비교 학습용)")
 	noNet := fs.Bool("no-net", false, "네트워크를 붙이지 않는다 (격리된 빈 netns)")
 	noConsole := fs.Bool("no-console", false, "컨테이너에 pty 콘솔을 붙이지 않는다")
 	stopTimeout := fs.Duration("stop-timeout", container.DefaultStopTimeout,
@@ -99,7 +102,8 @@ func cmdRun(args []string) error {
 	spec := &container.Spec{
 		Name: name, Rootfs: *rootfs, Command: cmdArgs,
 		Hostname: *hostname, Memory: *memory, Pids: *pids, CPU: *cpuLimit,
-		NoNet: *noNet, NoConsole: *noConsole, UseInit: *useInit,
+		NoOverlay: *noOverlay,
+		NoNet:     *noNet, NoConsole: *noConsole, UseInit: *useInit,
 		Quiet: *quiet, StopTimeout: *stopTimeout,
 	}
 

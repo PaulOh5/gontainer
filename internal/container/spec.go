@@ -37,6 +37,10 @@ type Spec struct {
 	Pids     string `json:"pids,omitempty"`
 	CPU      string `json:"cpu,omitempty"`
 
+	// NoOverlay 를 켜면 이미지에 직접 마운트한다 (Stage 8 까지의 동작).
+	// 컨테이너의 쓰기가 이미지에 그대로 남으므로 비교 학습용이다.
+	NoOverlay bool `json:"no_overlay,omitempty"`
+
 	NoNet     bool `json:"no_net,omitempty"`
 	NoConsole bool `json:"no_console,omitempty"`
 	UseInit   bool `json:"use_init,omitempty"`

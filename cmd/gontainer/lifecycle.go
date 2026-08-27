@@ -15,6 +15,7 @@ import (
 
 	"github.com/baro/gontainer/internal/console"
 	"github.com/baro/gontainer/internal/container"
+	"github.com/baro/gontainer/internal/overlay"
 	"github.com/baro/gontainer/internal/state"
 )
 
@@ -132,6 +133,12 @@ func cmdDelete(args []string) error {
 		if err := cmdStop([]string{name}); err != nil {
 			return err
 		}
+	}
+	// 상태 디렉터리 안에 overlay 의 merged 가 있다. 관리 프로세스가 SIGKILL 로
+	// 죽어 정리가 돌지 못했다면 아직 마운트된 채일 수 있고, 그대로 지우면 삭제가
+	// merged 를 통과해 컨테이너 파일시스템 안으로 들어간다. 먼저 걷어낸다.
+	if err := overlay.Cleanup(state.Dir(name)); err != nil {
+		return err
 	}
 	if err := state.RemoveAll(name); err != nil {
 		return err

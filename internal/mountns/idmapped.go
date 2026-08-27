@@ -16,9 +16,15 @@ import (
 // user namespace 에서 마운트한 것이다. 자식은 새 user namespace 소속이라
 // 그 권한이 없어 EPERM 이 난다.
 //
-// 반대로 이 마운트를 트리에 거는 move_mount 는 자식이 해야 한다. 부모의 mount
-// namespace 는 호스트 그 자체라서, 부모가 걸면 호스트를 오염시킨다.
-// 그래서 부모가 만들어 fd 로 넘기고 자식이 거는 구조가 된다.
+// 어디에 걸지는 두 갈래다.
+//
+//   - 직접 마운트(--no-overlay): 자식이 자기 mount namespace 안에서 건다.
+//     부모의 mount namespace 는 호스트 그 자체라서 부모가 걸면 호스트를
+//     오염시킨다. 그래서 부모가 만들어 fd 로 넘기고 자식이 거는 구조가 된다.
+//   - overlay(기본): 부모가 호스트의 mount namespace 에 건다. overlayfs 의
+//     lower 로 쓰려면 마운트가 경로로 존재해야 하고, overlay 를 쌓는 것도
+//     부모의 일이기 때문이다. 대신 부모가 정리를 책임진다
+//     (internal/overlay.Layout.Unmount).
 //
 // 순서에 이유가 있다. idmapped mount 는 마운트가 트리에 걸린 뒤에는 설정할 수
 // 없다. open_tree 로 걸리지 않은 상태의 마운트를 먼저 만들고, 속성을 확정한
@@ -58,8 +64,9 @@ func NewIdmappedMount(rootfs string, usernsFd int) (*os.File, error) {
 
 // AttachIdmappedRoot 는 떠 있는 마운트를 target 경로에 건다.
 //
-// 자식(새 mount namespace 안) 에서 호출한다. 걸고 나면 target 은 마운트 포인트가
-// 되므로, pivot_root 를 위한 self-bind 가 따로 필요 없다.
+// 걸고 나면 target 은 마운트 포인트가 되므로, 그 위에서 pivot_root 를 할 때
+// self-bind 가 따로 필요 없다. 어느 mount namespace 에 거는지는 호출자에
+// 달렸다 — NewIdmappedMount 주석 참고.
 func AttachIdmappedRoot(mountFd int, target string) error {
 	err := unix.MoveMount(mountFd, "", unix.AT_FDCWD, target, unix.MOVE_MOUNT_F_EMPTY_PATH)
 	if err != nil {

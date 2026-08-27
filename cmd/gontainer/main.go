@@ -19,7 +19,7 @@ import (
 	"github.com/baro/gontainer/internal/idmap"
 )
 
-const version = "0.1.0-stage8"
+const version = "0.1.0-stage9"
 
 func main() {
 	if err := run(os.Args[1:]); err != nil {

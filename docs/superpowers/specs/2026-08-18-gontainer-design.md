@@ -204,6 +204,65 @@ rootfs tarball의 파일은 uid 0 소유로 전개된다. 컨테이너의 uid 0�
 > 교훈은 "권한이 없어 실패하던 코드"가 권한이 생기는 순간 조용히 활성화된다는
 > 것이다. `.oldroot`는 이미지 레이아웃의 일부로 `image.Prepare`가 관리하며,
 > 컨테이너는 건드리지 않는다.
+>
+> **Stage 9에서 해소되었다.** 이미지는 overlayfs의 lower가 되어 읽기 전용으로만
+> 쓰인다. 컨테이너의 모든 쓰기는 자기 upper로 간다. 3.6 참고.
+
+### 3.6 이미지 공유 — overlayfs
+
+이미지 하나를 여러 컨테이너가 공유하되, 쓰기는 컨테이너별로 격리한다.
+
+```
+이미지 ──idmap──> <상태>/lower ─┐
+<상태>/upper (chown 100000) ────┼──overlay──> <상태>/merged ──> pivot_root
+<상태>/work ────────────────────┘
+```
+
+| 레이어 | 역할 |
+|---|---|
+| lower | 이미지의 idmapped 사본. 읽기 전용, 공유 |
+| upper | 컨테이너별 변경분. `stop` 후에도 남고 `delete`가 지운다 |
+| work | overlayfs가 원자적 연산에 쓰는 자리. upper와 같은 파일시스템이어야 한다 |
+| merged | 겹쳐 보이는 결과. 컨테이너의 루트 |
+
+> **매핑을 overlay 결과가 아니라 lower에 건다.** 자연스러운 순서는 overlay를
+> 먼저 쌓고 그 위에 idmapped mount를 거는 것이지만, 커널이 거부한다. overlayfs
+> 슈퍼블록은 idmapped mount의 대상이 아니라 `mount_setattr(MOUNT_ATTR_IDMAP)`이
+> `EINVAL`이다 (6.8에서 실측).
+>
+> ```
+> mount --bind -o X-mount.idmap=0:100000:65536 <overlay> <target>
+> -> filesystem was mounted, but failed to attach idmapping
+> ```
+>
+> 그래서 순서를 뒤집는다. overlayfs는 5.19부터 idmapped lower layer를 지원한다.
+> 그러면 merged 자체에는 매핑이 필요 없다 — 이미지의 파일은 lower의 매핑을 거쳐
+> 이미 100000으로 보이고, 컨테이너가 새로 쓰는 파일은 애초에 100000으로 만들어진다.
+> 마지막 100000 -> 0 변환은 user namespace가 해준다.
+
+> **upper는 마운트 전에 chown해야 한다.** upper 루트의 소유권이 그대로 컨테이너
+> `/`의 소유권이 된다(루트는 upper가 늘 존재하므로 lower의 매핑이 아니라 upper가
+> 이긴다). 호스트 root 소유로 두면 컨테이너가 `/`에 아무것도 만들 수 없다.
+> 마운트한 뒤에 chown하면 이미 만들어진 merged의 속성에 반영되지 않는다.
+
+> **Stage 3과 달라지는 점: 컨테이너가 쓴 파일의 디스크 소유권.** 직접 마운트에서는
+> idmapped mount가 양방향으로 변환해 디스크에 uid 0으로 저장되었다. overlay에서는
+> upper가 idmapped가 아니므로 100000으로 저장된다. 컨테이너가 보는 값은 그대로
+> 0이고, 오히려 호스트 root가 컨테이너의 파일을 소유하지 않게 되어 낫다.
+
+> **whiteout은 컨테이너의 권한이 아니라 마운트한 쪽의 권한으로 만들어진다.**
+> lower의 파일을 지우면 upper에 `c 0 0` 문자 장치가 생기는데, 컨테이너에는
+> 호스트 `CAP_MKNOD`가 없다. overlayfs가 마운트 시점의 자격(호스트 root)을
+> 기억했다가 upper 조작에 쓰기 때문에 동작한다.
+
+> **upper는 `stop` 후에도 남긴다.** 그래서 컨테이너가 상태를 가진다 — 재시작해도
+> 설치한 패키지와 고친 설정이 그대로다. LXC와 Docker도 같다. 지우는 것은
+> `delete`의 일이다.
+
+> **정리는 부모의 책임이다.** overlay와 lower는 부모가 호스트의 mount namespace에
+> 만든다. 자식의 mount namespace가 사라져도 그것은 남으므로 `cleanups`에 등록한다.
+> 관리 프로세스가 SIGKILL로 죽어 정리가 돌지 못한 경우를 대비해 `delete`도 먼저
+> 언마운트한다 — 마운트된 채로 상태 디렉터리를 지우면 삭제가 merged를 통과한다.
 
 ### 3.4 /dev 구성 — 이미지의 노드를 그대로 사용
 
@@ -631,6 +690,35 @@ NAT / forwarding 설정까지 직접 다루는 것이 학습 목표이며, Incus
 >
 > 표준 입력이 터미널이 아니면 pty를 만들지 않는다. pty에는 EOF를 전달할 방법이
 > 없어 파이프로 입력을 주면 안쪽 셸이 프롬프트에서 영영 기다린다.
+
+### Stage 9 — 이미지 공유 (overlayfs)
+
+- 학습: overlayfs의 레이어 구조, copy-up과 whiteout, idmapped lower layer,
+  user namespace에서 물려받은 마운트의 제약
+- 구현: `internal/overlay`, `--no-overlay`(예전 동작), `delete`가 쓰기 레이어까지 정리
+- 설계는 3.6 참고
+- **검증**: 이미지 불변, 컨테이너 간 격리, 재시작 후 변경 유지, 마운트 잔여 없음
+
+> **user namespace 안에서는 물려받은 마운트에 `pivot_root`를 할 수 없다.**
+> overlay의 merged는 부모가 호스트에서 만들므로 자식에게는 물려받은 마운트다.
+> 마운트 포인트가 맞는데도 `pivot_root`가 `EINVAL`이었다.
+>
+> user namespace와 함께 만들어진 mount namespace는 부모에게서 물려받은 마운트를
+> 전부 잠근다(`MNT_LOCKED`). 안에 감춰진 마운트를 드러내는 통로가 되기 때문이다.
+>
+> 그래서 `PivotRoot`의 조건은 "이미 마운트 포인트인가"가 아니라 **"이 mount
+> namespace 안에서 만들어진 마운트인가"** 다. self-bind가 답이 되는 이유도
+> "마운트 포인트로 만들어서"가 아니라 **"이 namespace 소속의 잠기지 않은 마운트를
+> 새로 만들어서"** 였다. Stage 2부터 있던 코드의 진짜 이유를 여기서 알게 되었다.
+>
+> ```
+> unshare -U -m -r  ->  pivot_root <물려받은 overlay>   EINVAL
+> unshare -U -m -r  ->  mount --rbind X X; pivot_root X  OK
+> ```
+
+> **Stage 2, 3의 검증 스크립트를 `--no-overlay`로 고정했다.** 그 스크립트들이
+> 확인하는 것은 이미지에 직접 마운트하는 경로다. 기본이 바뀌었다고 검사를
+> 고치면 원래 검증하던 것이 사라진다. overlay 쪽은 `verify-stage9.sh`가 본다.
 
 ## 6. 에러 처리
 

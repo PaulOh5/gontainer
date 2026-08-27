@@ -189,16 +189,19 @@ func setupMounts(trace func(string, ...any)) error {
 		return nil
 	}
 
-	// 부모가 만들어 넘긴 idmapped mount 를 rootfs 경로에 건다.
+	// --no-overlay 인 경우, 부모가 만들어 넘긴 idmapped mount 를 여기서 건다.
 	// 이 시점부터 컨테이너는 이미지 파일을 자기 uid 체계로 보게 된다.
-	// 건 결과가 곧 마운트 포인트라서 pivot_root 용 self-bind 도 불필요해진다.
-	idmapped := false
+	//
+	// overlay(기본)에서는 부모가 호스트에서 이미 겹쳐두었으므로 할 일이 없다.
+	// 다만 그렇게 물려받은 마운트에는 pivot_root 를 할 수 없다 — mountedHere
+	// 인자의 의미가 그것이다. mountns.PivotRoot 주석 참고.
+	mountedHere := false
 	if fd := fdFromEnv(EnvRootfsFD); fd >= 0 {
 		if err := mountns.AttachIdmappedRoot(fd, rootfs); err != nil {
 			return err
 		}
 		_ = syscall.Close(fd)
-		idmapped = true
+		mountedHere = true
 		trace("idmapped mount 부착 완료 — 이미지 소유권이 컨테이너 기준으로 변환된다")
 	}
 
@@ -220,7 +223,7 @@ func setupMounts(trace func(string, ...any)) error {
 		return err
 	}
 
-	if err := mountns.PivotRoot(rootfs, idmapped); err != nil {
+	if err := mountns.PivotRoot(rootfs, mountedHere); err != nil {
 		return err
 	}
 	trace("pivot_root 완료: %s", rootfs)
