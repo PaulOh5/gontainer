@@ -46,7 +46,7 @@ func Prepare(rootfs string) error {
 // 이미지를 고치는 일이므로 컨테이너 실행 시점이 아니라 이미지 준비 단계에서
 // 한 번만 한다. 여러 컨테이너가 같은 이미지를 공유하는데 실행할 때마다 고치면
 // 서로를 덮어쓴다.
-var bindTargets = []string{"etc/resolv.conf"}
+var bindTargets = []string{"etc/resolv.conf", "etc/hostname"}
 
 func ensureMountPoints(rootfs string) error {
 	for _, rel := range bindTargets {

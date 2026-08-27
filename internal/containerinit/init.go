@@ -46,6 +46,12 @@ const EnvInit = "GONTAINER_INIT"
 // 이미지 안의 파일을 고치지 않는 이유는 이미지가 공유 자원이기 때문이다.
 const EnvResolvConf = "GONTAINER_RESOLV_CONF"
 
+// EnvHostnameFile 은 컨테이너의 /etc/hostname 으로 bind mount 할 파일이다.
+//
+// sethostname 만으로는 부족하다. systemd 는 부팅하면서 /etc/hostname 을 읽어
+// 다시 설정하므로, 그것을 바꾸지 않으면 이미지에 적힌 이름(ubuntu)으로 돌아간다.
+const EnvHostnameFile = "GONTAINER_HOSTNAME_FILE"
+
 // syncFD 는 부모의 진행 신호를 기다리는 파이프다. 언제나 첫 ExtraFiles 이므로
 // 고정이다 (0,1,2 가 stdin/stdout/stderr 이므로 ExtraFiles[0] 은 fd 3).
 const syncFD = 3
@@ -200,6 +206,11 @@ func setupMounts(trace func(string, ...any)) error {
 	// 바꾸고 나면 소스가 있는 호스트 경로에 닿을 수 없다.
 	if rc := os.Getenv(EnvResolvConf); rc != "" {
 		if err := mountns.BindFile(rc, filepath.Join(rootfs, "etc/resolv.conf"), trace); err != nil {
+			return err
+		}
+	}
+	if hf := os.Getenv(EnvHostnameFile); hf != "" {
+		if err := mountns.BindFile(hf, filepath.Join(rootfs, "etc/hostname"), trace); err != nil {
 			return err
 		}
 	}

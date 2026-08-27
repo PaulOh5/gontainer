@@ -19,7 +19,7 @@ import (
 	"github.com/baro/gontainer/internal/idmap"
 )
 
-const version = "0.1.0-stage1"
+const version = "0.1.0-stage8"
 
 func main() {
 	if err := run(os.Args[1:]); err != nil {
@@ -43,8 +43,27 @@ func run(args []string) error {
 		// 여기부터는 자식 컨텍스트다. 호스트가 아니라 새 namespace 안이다.
 		return containerinit.Run(args[1:])
 
+	case SuperviseSubcommand:
+		// 백그라운드 관리 프로세스. 사용자가 직접 부를 일은 없다.
+		return cmdSupervise(args[1:])
+
 	case "run":
 		return cmdRun(args[1:])
+
+	case "list", "ls":
+		return cmdList(args[1:])
+
+	case "exec":
+		return cmdExec(args[1:])
+
+	case "stop":
+		return cmdStop(args[1:])
+
+	case "delete", "rm":
+		return cmdDelete(args[1:])
+
+	case "logs":
+		return cmdLogs(args[1:])
 
 	case "debug":
 		return cmdDebug(args[1:])
@@ -68,17 +87,17 @@ func usage(w *os.File) {
 사용법:
   gontainer <command> [args]
 
-구현된 명령:
-  run -- <cmd>      user namespace 안에서 명령 실행  (Stage 1)
-  debug <target>    학습용 관찰 도구
-  version           버전 출력
-  help              이 도움말
-
-계획된 명령:
-  exec <name> --    실행 중인 컨테이너에서 명령 실행  (Stage 8)
-  list              컨테이너 목록              (Stage 8)
-  stop <name>       컨테이너 정지              (Stage 8)
-  delete <name>     컨테이너 삭제              (Stage 8)
+명령:
+  run <name>            이미지의 init 을 백그라운드로 부팅 (system container)
+  run [<name>] -- <cmd> 명령을 PID 1 로 포그라운드 실행 (일회성)
+  list                  컨테이너 목록
+  exec <name> -- <cmd>  실행 중인 컨테이너에서 명령 실행
+  logs <name>           컨테이너 콘솔 로그
+  stop <name>           컨테이너 정지
+  delete <name>         컨테이너 삭제
+  debug <target>        학습용 관찰 도구
+  version               버전 출력
+  help                  이 도움말
 
 이 바이너리는 root 로 실행해야 한다. 컨테이너 내부의 uid 0 은 호스트 uid 100000 에
 매핑된다 (unprivileged container).

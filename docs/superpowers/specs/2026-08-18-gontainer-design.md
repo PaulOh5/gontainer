@@ -190,6 +190,11 @@ rootfs tarball의 파일은 uid 0 소유로 전개된다. 컨테이너의 uid 0�
 > 컨테이너가 공유할 수 있게 하지만, 지금 설계 그대로면 두 컨테이너가 같은 파일에
 > 쓰면 서로를 덮어쓴다. 실제 런타임은 overlayfs나 컨테이너별 사본으로 해결한다.
 >
+> **Stage 9로 분리했다.** Stage 8에서 컨테이너 여러 개를 동시에 돌리게 되었으나,
+> 각 컨테이너가 같은 이미지에 직접 쓰는 상태는 그대로다. overlayfs로 이미지를
+> lower(읽기 전용), 컨테이너별 디렉터리를 upper로 두는 것이 해법이며,
+> idmapped overlayfs의 커널 지원 여부를 먼저 확인해야 한다.
+>
 > **Stage 6에서 이 공백이 예상보다 일찍, 다른 경로로 터졌다.** `DetachOldRoot`가
 > 옛 루트를 분리한 뒤 빈 `.oldroot` 디렉터리를 `rmdir`했는데, Stage 3 이전에는
 > 권한이 없어 늘 실패하던 그 호출이 idmapped mount 이후 **성공하기 시작했다**.
@@ -555,8 +560,54 @@ NAT / forwarding 설정까지 직접 다루는 것이 학습 목표이며, Incus
 
 ### Stage 8 — 생명주기 완성
 
-- 학습: `setns`, PID namespace는 setns 후 fork가 필요하다는 점, state 관리
-- 구현: `exec`, `list`, `stop`(SIGRTMIN+3 -> 타임아웃 -> SIGKILL), `delete`
+- 학습: `setns`, PID namespace는 setns 후 fork가 필요하다는 점, state 관리,
+  데몬화(컨테이너가 실행 프로세스보다 오래 사는 구조)
+- 구현: `run <name>`(백그라운드), `exec`, `list`, `logs`,
+  `stop`(SIGRTMIN+3 -> 타임아웃 -> SIGKILL), `delete`
+
+> **CLI 모델을 LXC 쪽으로 정했다.** Stage 7까지의 `run -- <cmd>`는 Docker 모델
+> (명령이 곧 PID 1)이었으나, 이 프로젝트의 목표는 system container다.
+>
+> ```
+> gontainer run web              # 이미지의 init 을 백그라운드로 부팅
+> gontainer run web -- /bin/sh   # 명령을 PID 1 로 포그라운드 실행 (일회성)
+> ```
+>
+> `--`의 유무로 갈린다. `flag` 패키지가 `--`를 소비해버려 그것이 있었는지 알 수
+> 없으므로 파싱 전에 직접 자른다. 또한 `flag`는 첫 비플래그 인자에서 파싱을
+> 멈추므로, 사람에게 자연스러운 `run web --memory 1G` 순서를 받으려면 이름을
+> 먼저 떼어내야 한다.
+>
+> 일회성 경로를 남긴 이유는 Stage 1~7의 검증 스크립트가 전부 그것을 쓰고,
+> Stage 5의 `--init` 비교 실험에도 필요하기 때문이다.
+
+> **데몬화: 컨테이너가 실행 프로세스보다 오래 살아야 한다.** 그냥 반환하면 pty
+> master가 닫히고 `cleanups`가 돌아 cgroup·veth가 정리된다. 컨테이너만 남기고
+> 부모만 빠질 수 없으므로, 붙잡고 있을 프로세스가 따로 필요하다.
+>
+> 자기 자신을 `__supervise <name>`으로 다시 실행해 그 역할을 맡긴다. Docker의
+> `containerd-shim`, LXC의 monitor와 같은 자리다. `Setsid`로 새 세션을 만들어
+> 호출한 셸의 SIGHUP과 끊고, 콘솔 출력은 `console.log`로 받는다.
+>
+> `run`은 상태 파일이 생기기를 기다린다 — 그것이 "떴다"는 신호다. 실패하면
+> 로그를 그대로 보여준다. 관리 프로세스는 백그라운드라 오류를 볼 다른 경로가 없다.
+
+> **pid만으로는 생사를 판별할 수 없다.** pid는 재사용되므로 죽은 컨테이너의 번호를
+> 다른 프로세스가 물려받으면 살아있는 것으로 오인한다. **pid namespace의 inode
+> 번호**를 함께 기록해 대조한다. namespace가 사라지면 그 inode는 다시 쓰이지 않는다.
+
+> **정지와 정리는 다른 시점이다.** 컨테이너 PID 1이 죽어도 cgroup·veth·lease는
+> 아직 남아 있다 — 정리는 관리 프로세스가 하기 때문이다. `stop`이 PID 1의 죽음만
+> 보고 반환하면, 곧바로 이어지는 `delete`나 재실행이 남아 있는 자원과 부딪힌다.
+> 상태에 관리 프로세스의 pid를 함께 기록해 그것까지 기다린다.
+
+> **정지된 컨테이너의 상태 파일은 지우지 않는다.** 지우면 목록에서 통째로 사라져
+> 왜 죽었는지 확인할 길이 없어진다. `Alive()`가 생사를 정확히 판별하므로 파일이
+> 남아 있어도 STOPPED로 표시된다. 흔적은 `delete`가 지운다.
+
+> **`sethostname`만으로는 부족하다.** systemd가 부팅하면서 `/etc/hostname`을 읽어
+> 다시 설정하므로 이미지에 적힌 이름(`ubuntu`)으로 돌아간다. `resolv.conf`와 같이
+> 컨테이너별 파일을 만들어 bind mount한다.
 - **`exec` 구현 방식**: `setns(CLONE_NEWUSER)` 역시 싱글스레드 프로세스만 호출할 수 있어
   순수 Go로는 user namespace 참여가 불가능하다 (3.2와 같은 제약). **util-linux `nsenter`에
   위임**한다 — 싱글스레드 C 프로그램이므로 제약을 받지 않고, cgo 없이 즉시 동작한다.
@@ -567,6 +618,19 @@ NAT / forwarding 설정까지 직접 다루는 것이 학습 목표이며, Incus
   - user namespace를 건너뛰고 나머지 ns만 진입: 구현은 가장 쉬우나 exec된 프로세스가
     호스트 root 권한으로 돌아 컨테이너의 권한 모델을 깨뜨린다.
 - **검증**: run -> exec -> list -> stop -> delete 전체 왕복, 자원 잔여물 없음
+
+> **대화형 `exec`은 호스트 터미널을 raw 모드로 바꿔야 한다.** pty를 붙이면 에코를
+> 하는 주체가 둘이 된다 — 호스트 터미널의 로컬 에코와 컨테이너 pty의 에코. 입력이
+> 두 번 보이고, 호스트가 canonical 모드라 줄 단위로 모아 보내므로 탭 완성과 화살표
+> 키도 동작하지 않는다.
+>
+> 호스트에서 `ECHO`, `ICANON`, `ISIG`, `OPOST`를 끄고 바이트를 그대로 흘려보낸다.
+> 그 역할은 컨테이너 쪽 pty가 맡는다. 창 크기도 복사해야 하며(`TIOCSWINSZ`),
+> `SIGWINCH`를 받으면 다시 알려준다. 되돌리는 것은 `os.Exit` 경로에서도 해야 한다 —
+> raw인 채로 두면 셸로 돌아왔을 때 입력이 보이지 않는다.
+>
+> 표준 입력이 터미널이 아니면 pty를 만들지 않는다. pty에는 EOF를 전달할 방법이
+> 없어 파이프로 입력을 주면 안쪽 셸이 프롬프트에서 영영 기다린다.
 
 ## 6. 에러 처리
 
@@ -594,6 +658,7 @@ NAT / forwarding 설정까지 직접 다루는 것이 학습 목표이며, Incus
 | 2 | Stage 3-5 (idmapped mount, cgroup, PID 1) |
 | 3 | Stage 6-7 (네트워크, systemd) |
 | 4 | Stage 8 (생명주기 완성) |
+| 5 | Stage 9 (이미지 공유 — overlayfs) |
 
 각 세션 끝에 동작하는 결과물이 남는다.
 
