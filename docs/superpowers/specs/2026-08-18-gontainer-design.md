@@ -202,18 +202,33 @@ rootfs tarball의 파일은 uid 0 소유로 전개된다. 컨테이너의 uid 0�
 
 ### 3.4 /dev 구성 — 이미지의 노드를 그대로 사용
 
-> **Stage 2에서 정정됨.** 최초 설계는 "`/dev`에 tmpfs를 올리고 호스트의 노드를
-> bind mount한다"였다. 전제는 맞다 — user namespace 안에서는 root라도 `mknod`가
-> `EPERM`이다 (실측 확인). 그러나 **이미 존재하는 노드를 여는 데는 아무 제약이
-> 없고**, cloud image rootfs에는 `console`, `null`, `zero`, `full`, `random`,
-> `urandom`이 이미 들어 있다. tmpfs로 덮지 않으면 bind mount 목록 자체가 불필요하다.
-> LXC가 bind mount를 하는 것은 tmpfs `/dev`를 쓰기 때문이다.
+> **Stage 2에서 정정했다가 Stage 7에서 원래 설계로 되돌렸다.**
+>
+> Stage 2에서는 "이미 존재하는 노드를 여는 데는 제약이 없으니 tmpfs와 bind
+> mount가 불필요하다"고 판단했다. 단순한 명령을 실행하는 데는 맞는 판단이었다.
+>
+> 그러나 **systemd는 `/dev`가 마운트 포인트일 것을 요구한다.** systemd의
+> `mount_setup`은 이미 마운트된 경로는 건너뛰지만, 그렇지 않으면 `devtmpfs`를
+> 직접 올리려 하고 user namespace 안에서는 그것이 `EPERM`이다.
+>
+> ```
+> Failed to mount devtmpfs (type devtmpfs) on /dev: Operation not permitted
+> [!!!!!!] Failed to mount API filesystems.
+> ```
+>
+> 교훈은 "이 제약은 우회할 수 있다"와 "이 구조가 필요하다"가 다른 문제라는 것이다.
+> `mknod`가 막힌다는 전제는 처음부터 맞았고, 결론(tmpfs + bind mount)도 맞았다.
+> Stage 2에서 그 결론이 불필요해 보였던 것은 systemd를 아직 띄우지 않았기 때문이다.
 
-`/dev`는 rootfs가 제공하는 것을 그대로 쓴다. 추가로 마운트가 필요한 것만 올린다.
+`/dev`는 tmpfs로 올리고 필요한 것을 채운다 (`internal/mountns/dev.go`).
 
-- `devpts`: `mount -t devpts -o newinstance,ptmxmode=0666,mode=0620,gid=5` (Stage 7)
-- `/dev/shm`: tmpfs (Stage 7)
-- `/dev/mqueue`: 이미지에 없음. systemd가 요구하면 Stage 7에서 추가
+- tmpfs `mode=755,size=64k`
+- bind mount: `null`, `zero`, `full`, `random`, `urandom`, `tty`
+- `console`: 부모가 할당한 pty slave를 bind mount
+- symlink: `fd`, `stdin`, `stdout`, `stderr` → `/proc/self/fd/*`
+- `devpts`: `newinstance,ptmxmode=0666,mode=0620,gid=5` (pivot_root 이후)
+- `/dev/shm`: tmpfs (pivot_root 이후)
+- `/dev/ptmx`: `/dev/pts/ptmx`를 bind mount
 
 ### 3.5 네트워크 — 전용 브리지 gontbr0
 
@@ -485,8 +500,58 @@ NAT / forwarding 설정까지 직접 다루는 것이 학습 목표이며, Incus
   - 3.4의 `/dev` 구성
   - `SIGRTMIN+3`(37) = poweroff 규약
 - 구현: `containerinit`의 systemd 전용 준비 경로
-- **검증**: `gontainer exec demo -- systemctl is-system-running` /
-  `systemctl list-units --failed` / `journalctl` 동작
+- **검증**: `systemctl is-system-running` = running, 실패 유닛 0개,
+  `journalctl` 동작, SIGRTMIN+3으로 정상 종료
+
+> **콘솔에는 pty가 필요하다.** systemd는 부팅 메시지와 오류를 `/dev/console`에
+> 쓴다. 이미지의 `/dev/console`은 char device(5,1)이고 그것을 열면 호스트의 시스템
+> 콘솔로 이어지므로, 실행한 터미널에는 아무것도 보이지 않는다. 실제로 systemd가
+> 조용히 255로 죽는 것처럼 보였고, 원인을 못 보는 상태로 한참을 헤맸다.
+>
+> 표준 출력을 그대로 `/dev/console`에 bind mount할 수는 없다. bind mount의 소스는
+> 파일시스템 상의 경로여야 하는데 표준 출력은 대개 **익명 파이프**이고 파이프에는
+> 경로가 없다(`EINVAL`). pty의 slave는 `/dev/pts/N`이라는 실재하는 장치 파일이므로
+> bind mount할 수 있다. systemd-nspawn과 LXC도 같은 방식이다.
+>
+> pty 관련해서 걸린 것 두 가지:
+> - **slave를 컨테이너 uid로 `chown`해야 한다.** 호스트 root 소유에 모드 0620이라
+>   그대로 두면 컨테이너가 자기 콘솔에 쓸 수 없다(`EACCES`). cgroup 위임과 같은
+>   상황이며, devpts도 idmapped mount를 지원하지 않아 `chown`이 답이다.
+> - **부모가 slave를 너무 일찍 닫으면 안 된다.** 자식은 `pivot_root` 직전에야
+>   slave를 bind mount하는데, 그 전에 부모가 닫으면 slave를 연 프로세스가 0이 되어
+>   master 읽기가 `EIO`로 끝난다. 이후 콘솔 출력이 통째로 사라진다.
+
+> **컨테이너에서 성립하지 않는 유닛은 마스킹한다.** 마스킹은 유닛 파일을
+> `/dev/null`로 향하는 심볼릭 링크로 덮는 것이고, `/run/systemd/system`에 만든다.
+> `/run`은 우리가 올린 tmpfs라 컨테이너마다 독립적이고 이미지를 오염시키지 않으며,
+> systemd의 유닛 검색 경로에서 `/usr/lib`보다 우선한다.
+>
+> | 유닛 | 이유 |
+> |---|---|
+> | `sys-kernel-{config,debug,tracing}.mount` | 해당 파일시스템을 userns에서 마운트할 수 없다 |
+> | `systemd-remount-fs.service` | 컨테이너의 루트는 호스트가 관리한다 |
+> | `systemd-networkd-wait-online.service` | eth0을 gontainer가 직접 설정하므로 networkd가 관리 대상으로 보지 않아 **영원히 대기한다** |
+> | `proc-sys-fs-binfmt_misc.automount` | 컨테이너에서 지원되지 않는다 |
+>
+> 마스킹은 systemd를 띄울 때만 한다. 실행할 명령의 basename이 `systemd` 또는
+> `init`인지로 판단한다.
+
+> **`SIGRTMIN+3`의 실제 번호는 libc가 정한다.** systemd는 PID 1일 때 SIGTERM을
+> 무시하고, 종료 요청으로 `SIGRTMIN+3`(poweroff)을 받는다. glibc는 32, 33을 스레드
+> 구현에 예약하고 34부터 내주므로 실제 번호는 **37**이다. Go의 `syscall` 패키지에는
+> 실시간 시그널 상수가 없어 직접 계산한다.
+
+> **종료 유예 3초는 system container에 부족했다.** Stage 4에서 정한 값인데, 그때는
+> PID 1이 단일 프로세스라 충분했다. systemd는 서비스 수십 개를 순서대로 정지시켜야
+> 하고 부팅 직후일수록 오래 걸린다 — 실측으로 부팅 3초 시점에 종료가 3.6초,
+> 8초 시점에 1.0초, 15초 시점에 0.7초였다. `--stop-timeout`으로 설정 가능하게 하고
+> 기본값을 Docker와 같은 10초로 바꿨다.
+
+> **예상과 달랐던 것: `systemd-resolved`와 bind mount의 충돌은 없었다.** Stage 6에서
+> "resolved가 `/etc/resolv.conf`를 자기 스텁으로 바꾸려다 실패할 것"이라 예상했으나,
+> resolved는 active 상태로 뜨고 우리가 bind mount한 파일도 그대로 유지되며 이름
+> 해석도 정상이었다. 마운트된 파일은 교체할 수 없으므로 resolved가 조용히 포기한
+> 것으로 보인다.
 
 ### Stage 8 — 생명주기 완성
 

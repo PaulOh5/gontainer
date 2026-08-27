@@ -64,7 +64,7 @@ check "cgroup fd 가 clone3 에 전달됨"  '[[ "$clone_out" == *"cgroup="* ]]'
 # 승격하므로 3초 남짓이면 끝나야 한다. Stage 5 에서 PID 1 이 시그널을 다루게
 # 되면 이 항목은 승격 없이 통과해야 한다.
 sig_start=$SECONDS
-timeout 1 sudo ./gontainer run --quiet --rootfs "$R" --name v4sig -- /bin/sleep 60 >/dev/null 2>&1
+timeout 1 sudo ./gontainer run --quiet --stop-timeout 3s --rootfs "$R" --name v4sig -- /bin/sleep 60 >/dev/null 2>&1
 sig_elapsed=$(( SECONDS - sig_start ))
 check "SIGTERM 후에도 cgroup 정리됨"  "[ ! -d $CG/v4sig ]"
 check "SIGTERM 이 무한 대기하지 않음"  "[ $sig_elapsed -le 8 ]"

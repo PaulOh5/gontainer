@@ -4,6 +4,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -13,6 +14,7 @@ import (
 	"time"
 
 	"github.com/baro/gontainer/internal/cgroup"
+	"github.com/baro/gontainer/internal/console"
 	"github.com/baro/gontainer/internal/containerinit"
 	"github.com/baro/gontainer/internal/idmap"
 	"github.com/baro/gontainer/internal/image"
@@ -20,8 +22,40 @@ import (
 	"github.com/baro/gontainer/internal/network"
 )
 
-// shutdownGrace 는 SIGTERM 전달 후 SIGKILL 로 승격하기까지의 유예 시간이다.
-const shutdownGrace = 3 * time.Second
+// defaultStopTimeout 은 종료 시그널 전달 후 SIGKILL 로 승격하기까지의 유예다.
+//
+// Stage 4 에서는 3초 고정이었다. 그때는 PID 1 이 sleep 같은 단일 프로세스라
+// 3초면 충분했다. system container 는 다르다 — systemd 가 서비스 수십 개를
+// 순서대로 정지시켜야 하고, 부팅 직후일수록 오래 걸린다(실측: 부팅 3초 시점에
+// 종료가 3.6초, 15초 시점에는 0.7초).
+//
+// Docker 의 기본값과 같은 10초로 잡는다. systemd 자신의
+// DefaultTimeoutStopSec 는 90초이므로 이보다도 짧다.
+const defaultStopTimeout = 10 * time.Second
+
+// consoleDrainTimeout 은 컨테이너 종료 후 pty 에 남은 출력을 기다리는 시간이다.
+const consoleDrainTimeout = 300 * time.Millisecond
+
+// sigPowerOff 는 systemd 에게 정상 종료를 요청하는 시그널이다.
+//
+// systemd 는 PID 1 일 때 SIGTERM 을 무시한다 — 시스템 관리자가 종료 요청으로
+// 받아들일 시그널을 따로 정해두었기 때문이다. 문서상 SIGRTMIN+3 이 poweroff,
+// +4 가 halt, +5 가 reboot 다.
+//
+// SIGRTMIN 의 실제 번호는 libc 가 정한다. glibc 는 32, 33 을 스레드 구현에
+// 예약하고 34 부터 내주므로 SIGRTMIN+3 은 37 이다. Go 의 syscall 패키지에는
+// 실시간 시그널 상수가 없어 직접 계산한다.
+const (
+	sigRTMin    = 34
+	sigPowerOff = syscall.Signal(sigRTMin + 3)
+)
+
+// isSystemdTarget 은 실행할 명령이 systemd 인지 어림한다.
+// 종료 시그널을 무엇으로 보낼지 결정하는 데 쓴다.
+func isSystemdTarget(cmd string) bool {
+	base := filepath.Base(cmd)
+	return base == "systemd" || base == "init"
+}
 
 // cmdRun 은 부모(호스트) 컨텍스트다.
 //
@@ -41,6 +75,9 @@ func cmdRun(args []string) error {
 	cpuLimit := fs.String("cpu", "", "CPU 상한 (예: 50%, 1.5)")
 	hostname := fs.String("hostname", "", "컨테이너 hostname (비우면 컨테이너 이름을 쓴다)")
 	noNet := fs.Bool("no-net", false, "네트워크를 붙이지 않는다 (격리된 빈 netns)")
+	noConsole := fs.Bool("no-console", false, "컨테이너에 pty 콘솔을 붙이지 않는다")
+	stopTimeout := fs.Duration("stop-timeout", defaultStopTimeout,
+		"종료 시그널을 보낸 뒤 SIGKILL 로 승격하기까지의 유예")
 	useInit := fs.Bool("init", false,
 		"컨테이너의 PID 1 을 gontainer 가 맡는다. 좀비를 수거하고 시그널을 전달한다.\n"+
 			"\t끄면 지정한 명령이 그대로 PID 1 이 되며, PID 1 의 의무는 그 프로그램 책임이 된다.")
@@ -154,9 +191,16 @@ func cmdRun(args []string) error {
 	// clone(2) 은 fork 와 exec 사이의 싱글스레드 구간에서 일어나므로 안전하다.
 	child := exec.Command("/proc/self/exe", append([]string{containerinit.Subcommand}, target...)...)
 	child.Stdin, child.Stdout, child.Stderr = os.Stdin, os.Stdout, os.Stderr
-	// ExtraFiles 의 슬라이스 순서가 곧 자식의 fd 번호다 (3 부터).
-	// internal/containerinit 의 syncFD / rootfsFD 상수와 반드시 짝을 맞춰야 한다.
-	child.ExtraFiles = []*os.File{syncR} // fd 3
+	child.Env = os.Environ()
+	// ExtraFiles[i] 는 자식에서 fd 3+i 가 된다. 옵션에 따라 넘기는 것이 달라져
+	// 번호가 고정되지 않으므로, 순서에 의존하는 대신 실제 번호를 환경변수로
+	// 알려준다. 슬라이스 순서를 바꿔도 자식이 엉뚱한 fd 를 읽지 않는다.
+	child.ExtraFiles = []*os.File{syncR} // fd 3 = 동기화 파이프 (고정)
+	passFD := func(f *os.File, env string) {
+		child.ExtraFiles = append(child.ExtraFiles, f)
+		fd := 2 + len(child.ExtraFiles) // 0,1,2 다음부터
+		child.Env = append(child.Env, fmt.Sprintf("%s=%d", env, fd))
+	}
 	// 매핑과 자격 전환은 반드시 clone(2) 과 exec(2) 사이에서 일어나야 한다.
 	//
 	// 이유가 두 겹이다.
@@ -212,7 +256,6 @@ func cmdRun(args []string) error {
 		// capability 가 살아 있어서 setuid 가 허용된다.
 		Credential: &syscall.Credential{Uid: 0, Gid: 0},
 	}
-	child.Env = os.Environ()
 	if *quiet {
 		child.Env = append(child.Env, containerinit.EnvQuiet+"=1")
 	}
@@ -221,6 +264,11 @@ func cmdRun(args []string) error {
 		hn = cgName
 	}
 	child.Env = append(child.Env, containerinit.EnvHostname+"="+hn)
+
+	// systemd 는 이 변수로 컨테이너 안임을 판단한다. 없으면 실기기로 오인해
+	// 하드웨어 관련 유닛을 띄우려 든다. 값은 런타임 이름이며, systemd 가 모르는
+	// 값이면 "container-other" 로 취급한다 — 컨테이너로 인식되는 데는 충분하다.
+	child.Env = append(child.Env, "container=gontainer")
 	if *useInit {
 		child.Env = append(child.Env, containerinit.EnvInit+"=1")
 	}
@@ -257,7 +305,23 @@ func cmdRun(args []string) error {
 		defer mnt.Close()
 		trace("idmapped mount 준비 완료 (아직 트리에 걸리지 않음)")
 
-		child.ExtraFiles = append(child.ExtraFiles, mnt) // fd 4
+		passFD(mnt, containerinit.EnvRootfsFD)
+	}
+
+	// 콘솔용 pty. slave 를 자식에게 넘겨 /dev/console 로 연결하게 하고,
+	// 부모는 master 를 읽어 자기 출력으로 흘려보낸다.
+	var pty *console.PTY
+	if !*noConsole {
+		pty, err = console.Open()
+		if err != nil {
+			return err
+		}
+		defer pty.Close()
+		if err := pty.Chown(int(idmap.Default.HostID), int(idmap.Default.HostID)); err != nil {
+			return err
+		}
+		child.Env = append(child.Env, containerinit.EnvConsole+"="+pty.SlavePath)
+		trace("콘솔 pty 준비 완료 — %s (uid %d 소유)", pty.SlavePath, idmap.Default.HostID)
 	}
 
 	if err := child.Start(); err != nil {
@@ -265,6 +329,42 @@ func cmdRun(args []string) error {
 	}
 	pid := child.Process.Pid
 	trace("자식 생성됨 (호스트 기준 pid=%d)", pid)
+
+	consoleDone := make(chan struct{})
+	if pty != nil {
+		// 부모의 slave 를 여기서 닫으면 안 된다.
+		//
+		// 자식은 pivot_root 직전에야 slave 를 bind mount 하고, 그 전까지는 아무도
+		// slave 를 열고 있지 않다. slave 를 연 프로세스가 0 이 되는 순간 master
+		// 읽기가 EIO 로 끝나므로, 여기서 닫으면 복사 goroutine 이 곧바로 죽고
+		// 이후의 콘솔 출력이 통째로 사라진다.
+		//
+		// 컨테이너가 끝난 뒤 drainConsole 에서 닫는다.
+		go func() {
+			defer close(consoleDone)
+			// 컨테이너가 콘솔에 쓴 것을 그대로 흘려보낸다. 컨테이너가 끝나면
+			// master 읽기가 EIO 로 끝나므로 오류는 무시한다.
+			_, _ = io.Copy(os.Stdout, pty.Master)
+		}()
+	} else {
+		close(consoleDone)
+	}
+
+	// drainConsole 은 컨테이너가 끝난 뒤 pty 에 남은 출력을 마저 흘려보낸다.
+	//
+	// 자식이 죽었다고 해서 pty 버퍼가 빈 것은 아니다. 그대로 종료하면 마지막
+	// 메시지가 사라지는데, 하필 그 마지막 메시지가 실패 원인인 경우가 많다.
+	// 읽기 마감을 걸어 복사 goroutine 이 스스로 끝나게 한 뒤 기다린다.
+	drainConsole := func() {
+		if pty == nil {
+			return
+		}
+		// 부모 쪽 slave 를 닫아 컨테이너가 남긴 출력만 남게 한다.
+		pty.CloseSlave()
+		// 읽기 마감을 걸어 복사 goroutine 이 스스로 끝나게 한다.
+		_ = pty.Master.SetReadDeadline(time.Now().Add(consoleDrainTimeout))
+		<-consoleDone
+	}
 
 	// 자식이 끝났음을 알리는 채널. 시그널 승격 타이머가 이걸 본다.
 	childDone := make(chan struct{})
@@ -278,10 +378,23 @@ func cmdRun(args []string) error {
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
 	defer signal.Stop(sigCh)
+	// systemd 는 SIGTERM 을 무시하므로 종료 요청을 자기 규약대로 바꿔 보낸다.
+	stopSignal := func(sig os.Signal) os.Signal { return sig }
+	if isSystemdTarget(target[0]) {
+		stopSignal = func(sig os.Signal) os.Signal {
+			if sig == syscall.SIGTERM || sig == syscall.SIGINT {
+				return sigPowerOff
+			}
+			return sig
+		}
+		trace("종료 시그널로 SIGRTMIN+3(%d) 을 쓴다 (systemd poweroff 규약)", int(sigPowerOff))
+	}
+
 	go func() {
 		for sig := range sigCh {
-			trace("시그널 %v 수신 — 컨테이너에 전달", sig)
-			_ = child.Process.Signal(sig)
+			out := stopSignal(sig)
+			trace("시그널 %v 수신 — 컨테이너에 %v 전달", sig, out)
+			_ = child.Process.Signal(out)
 
 			// 전달만으로는 끝나지 않을 수 있다. 커널은 pid namespace 의 init 에
 			// SIGNAL_UNKILLABLE 을 걸어서, 핸들러를 등록하지 않은 시그널은
@@ -294,13 +407,12 @@ func cmdRun(args []string) error {
 			// Stage 5 에서 PID 1 이 제대로 시그널을 다루게 되면 이 승격은
 			// 예외 경로가 되고, 정상 경로는 위의 전달만으로 끝난다.
 			go func() {
-				timer := time.NewTimer(shutdownGrace)
+				timer := time.NewTimer(*stopTimeout)
 				defer timer.Stop()
 				select {
 				case <-childDone:
 				case <-timer.C:
-					trace("%v 안에 종료하지 않음 — SIGKILL 로 승격 "+
-						"(컨테이너 PID 1 에 시그널 핸들러가 없다. Stage 5 참고)", shutdownGrace)
+					trace("%v 안에 종료하지 않음 — SIGKILL 로 승격", *stopTimeout)
 					_ = child.Process.Kill()
 				}
 			}()
@@ -337,6 +449,7 @@ func cmdRun(args []string) error {
 
 	waitErr := child.Wait()
 	close(childDone)
+	drainConsole()
 
 	// 종료 후 cgroup 통계를 읽는다. memory.events 는 프로세스가 죽은 뒤에도
 	// 남아 있어서 OOM 으로 죽었는지 사후에 확인할 수 있다.

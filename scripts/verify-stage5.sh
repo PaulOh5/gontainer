@@ -64,7 +64,7 @@ check "--init 이 좀비를 수거한다"       "[ $z_on -eq 0 ]"
 # SIGKILL 로 승격한다. --init 이면 즉시 응답해야 한다.
 elapsed() {
   local s=$SECONDS
-  timeout 1 sudo ./gontainer run --quiet $1 --rootfs "$R" --name "$2" -- /bin/sleep 30 >/dev/null 2>&1
+  timeout 1 sudo ./gontainer run --quiet --stop-timeout 3s $1 --rootfs "$R" --name "$2" -- /bin/sleep 30 >/dev/null 2>&1
   echo $(( SECONDS - s ))
 }
 t_off=$(elapsed "" v5soff)

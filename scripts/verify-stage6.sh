@@ -57,7 +57,7 @@ rm -f /tmp/v6c*.ip
 check "정상 종료 후 lease 0"           "[ \$($G --name v6ok -- /bin/true >/dev/null 2>&1; leases) -eq 0 ]"
 $G --name v6ng -- /bin/sh -c 'exit 42' >/dev/null 2>&1
 check "비정상 종료 후 lease 0"          "[ \$(leases) -eq 0 ]"
-timeout 1 sudo ./gontainer run --quiet --init --rootfs "$R" --name v6sig -- /bin/sleep 30 >/dev/null 2>&1
+timeout 1 sudo ./gontainer run --quiet --init --stop-timeout 3s --rootfs "$R" --name v6sig -- /bin/sleep 30 >/dev/null 2>&1
 check "시그널 종료 후 lease 0"          "[ \$(leases) -eq 0 ]"
 check "잔여 veth 없음"                  "[ \$(veths) -eq 0 ]"
 

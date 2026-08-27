@@ -17,6 +17,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 
@@ -45,13 +46,31 @@ const EnvInit = "GONTAINER_INIT"
 // 이미지 안의 파일을 고치지 않는 이유는 이미지가 공유 자원이기 때문이다.
 const EnvResolvConf = "GONTAINER_RESOLV_CONF"
 
-// 부모가 ExtraFiles 로 넘겨준 fd 들. 0,1,2 가 stdin/stdout/stderr 이므로
-// ExtraFiles[i] 는 fd 3+i 가 된다. cmd/gontainer/run.go 의 슬라이스 순서와
-// 반드시 일치해야 하며, 어긋나도 컴파일러는 아무 경고를 주지 않는다.
-const (
-	syncFD   = 3 // 부모의 진행 신호를 기다리는 파이프
-	rootfsFD = 4 // idmapped mount (rootfs 를 지정한 경우에만 존재)
-)
+// syncFD 는 부모의 진행 신호를 기다리는 파이프다. 언제나 첫 ExtraFiles 이므로
+// 고정이다 (0,1,2 가 stdin/stdout/stderr 이므로 ExtraFiles[0] 은 fd 3).
+const syncFD = 3
+
+// 나머지 fd 는 옵션에 따라 있을 수도 없을 수도 있어 번호가 고정되지 않는다.
+// 슬라이스 순서에 의존하면 옵션 조합이 바뀔 때 조용히 어긋나므로, 부모가
+// 실제 번호를 환경변수로 알려준다.
+const EnvRootfsFD = "GONTAINER_FD_ROOTFS" // idmapped mount
+
+// EnvConsole 은 컨테이너의 /dev/console 로 쓸 pty slave 의 경로다.
+// fd 가 아니라 경로인 이유는 mountns.BindConsole 주석 참고.
+const EnvConsole = "GONTAINER_CONSOLE"
+
+// fdFromEnv 는 환경변수에 담긴 fd 번호를 읽는다. 없으면 -1 이다.
+func fdFromEnv(name string) int {
+	v := os.Getenv(name)
+	if v == "" {
+		return -1
+	}
+	n, err := strconv.Atoi(v)
+	if err != nil {
+		return -1
+	}
+	return n
+}
 
 // Run 은 자식 컨텍스트의 진입점이다. 성공하면 돌아오지 않는다 (exec 으로 교체됨).
 func Run(args []string) error {
@@ -101,6 +120,14 @@ func Run(args []string) error {
 	path, err := exec.LookPath(args[0])
 	if err != nil {
 		return fmt.Errorf("%s 를 찾을 수 없음: %w", args[0], err)
+	}
+
+	// systemd 를 띄우는 경우에만 컨테이너에서 성립하지 않는 유닛을 마스킹한다.
+	// /run 이 이미 tmpfs 로 올라와 있어야 한다.
+	if looksLikeSystemd(path) {
+		if err := maskSystemdUnits(trace); err != nil {
+			return err
+		}
 	}
 
 	// 여기서 두 갈래로 나뉜다.
@@ -160,11 +187,11 @@ func setupMounts(trace func(string, ...any)) error {
 	// 이 시점부터 컨테이너는 이미지 파일을 자기 uid 체계로 보게 된다.
 	// 건 결과가 곧 마운트 포인트라서 pivot_root 용 self-bind 도 불필요해진다.
 	idmapped := false
-	if f := os.NewFile(rootfsFD, "idmapped-rootfs"); f != nil {
-		if err := mountns.AttachIdmappedRoot(int(f.Fd()), rootfs); err != nil {
+	if fd := fdFromEnv(EnvRootfsFD); fd >= 0 {
+		if err := mountns.AttachIdmappedRoot(fd, rootfs); err != nil {
 			return err
 		}
-		f.Close()
+		_ = syscall.Close(fd)
 		idmapped = true
 		trace("idmapped mount 부착 완료 — 이미지 소유권이 컨테이너 기준으로 변환된다")
 	}
@@ -176,6 +203,11 @@ func setupMounts(trace func(string, ...any)) error {
 			return err
 		}
 	}
+	// /dev 를 tmpfs 로 만들고 장치를 채운다. pivot_root 보다 먼저여야 한다 —
+	// 소스가 호스트의 /dev 이기 때문이다.
+	if err := mountns.MountDev(rootfs, os.Getenv(EnvConsole), trace); err != nil {
+		return err
+	}
 
 	if err := mountns.PivotRoot(rootfs, idmapped); err != nil {
 		return err
@@ -184,6 +216,12 @@ func setupMounts(trace func(string, ...any)) error {
 
 	if err := mountns.MountAPIFilesystems(trace); err != nil {
 		return fmt.Errorf("API 파일시스템 마운트: %w", err)
+	}
+
+	// 실행 시점에만 존재해야 하는 마운트들. 이미지의 정적인 내용과 달리
+	// 이전 실행의 흔적을 물려받으면 안 되는 것들이다.
+	if err := mountns.MountContainerRuntime(trace); err != nil {
+		return err
 	}
 
 	// cgroup namespace 안에서 cgroup2 를 올린다. CLONE_NEWCGROUP 덕분에
